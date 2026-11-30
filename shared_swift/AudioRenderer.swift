@@ -157,9 +157,11 @@ extension AudioRenderer: RTCAudioRenderer {
 
         let serializedBuffer = convertedBuffer.serializeAsBytes()
 
-        // Send the result to Flutter on the main thread
-        DispatchQueue.main.async {
-            eventSink(serializedBuffer)
+        // Send the result to Flutter on the main thread. The sink is read at
+        // delivery, not captured here, so a detach between render and delivery
+        // drops the buffer instead of sending on a torn-down engine.
+        DispatchQueue.main.async { [weak self] in
+            self?.eventSink?(serializedBuffer)
         }
     }
 }

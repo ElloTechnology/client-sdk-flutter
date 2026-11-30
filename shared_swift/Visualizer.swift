@@ -69,9 +69,12 @@ public class Visualizer: NSObject, RTCAudioRenderer, FlutterStreamHandler {
         channel?.setStreamHandler(self)
     }
 
+    /// Main thread only. Buffers rendered before the stop may still have a send
+    /// queued on the main queue; clearing the sink makes those sends no-ops.
     public func stop() {
         _track?.remove(audioRenderer: self)
         channel?.setStreamHandler(nil)
+        eventSink = nil
     }
 
     deinit {

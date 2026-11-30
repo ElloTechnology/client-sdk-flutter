@@ -60,6 +60,10 @@ public class LiveKitPlugin: NSObject, FlutterPlugin {
 
     #if os(iOS)
     var cancellable = Set<AnyCancellable>()
+
+    // Resolves the scene hosting this engine's view controller when a scene
+    // disconnects. The engine owns its registrars, so this stays weak.
+    weak var registrar: FlutterPluginRegistrar?
     #endif
 
     public static func register(with registrar: FlutterPluginRegistrar) {
@@ -100,6 +104,9 @@ public class LiveKitPlugin: NSObject, FlutterPlugin {
         applyPendingEngineAvailabilityIfNeeded()
 
         #if os(iOS)
+        instance.registrar = registrar
+        instance.observeEngineTeardown()
+
         BroadcastManager.shared.isBroadcastingPublisher
             .sink { isBroadcasting in
                 channel.invokeMethod("broadcastStateChanged", arguments: isBroadcasting)
@@ -240,6 +247,27 @@ public class LiveKitPlugin: NSObject, FlutterPlugin {
         }
 
         result(true)
+    }
+
+    /// Stops every native-to-Dart sender this plugin owns: visualizers,
+    /// renderers, the audio-engine state notifications and the broadcast-state
+    /// subscription. Called when the engine tears down its shell, after which
+    /// any send on `binaryMessenger` raises and Dart can no longer stop them
+    /// itself. Main thread only, so it is ordered before any send it cancels.
+    func detachFromDart() {
+        for processors in audioProcessors.values {
+            for visualizer in processors.visualizers.values {
+                visualizer.stop()
+            }
+            for renderer in processors.renderers.values {
+                renderer.detach()
+            }
+        }
+        audioProcessors.removeAll()
+        audioEngineObserver?.detachChannel()
+        #if os(iOS)
+        cancellable.removeAll()
+        #endif
     }
 
     public func parseAudioFormat(args: [String: Any?]) -> AVAudioFormat? {
@@ -858,6 +886,54 @@ extension LiveKitPlugin {
 }
 #endif
 
+#if os(iOS)
+@available(iOS 13.0, *)
+extension LiveKitPlugin {
+    /// The Flutter view controller destroys its engine's shell when the app
+    /// terminates and when the scene hosting it disconnects; swiping the app
+    /// away mid-session does both. From then on every send on
+    /// `binaryMessenger` raises `NSInternalInconsistencyException: Sending a
+    /// message before the FlutterEngine has been run.`, and Dart is gone, so it
+    /// can never stop the visualizers itself. WebRTC keeps rendering audio
+    /// until the process exits, and every buffer queues a main-thread send.
+    ///
+    /// The view controller tears the shell down while these same notifications
+    /// are being posted on the main thread. Detaching here, in that same post,
+    /// is therefore ordered before any queued send runs, and each of those
+    /// sends finds no sink.
+    func observeEngineTeardown() {
+        let center = NotificationCenter.default
+        center.addObserver(self,
+                           selector: #selector(engineHostWillTerminate(_:)),
+                           name: UIApplication.willTerminateNotification,
+                           object: nil)
+        center.addObserver(self,
+                           selector: #selector(engineHostSceneWillDisconnect(_:)),
+                           name: UIScene.willDisconnectNotification,
+                           object: nil)
+    }
+
+    @objc private func engineHostWillTerminate(_: Notification) {
+        detachFromDart()
+    }
+
+    @objc private func engineHostSceneWillDisconnect(_ notification: Notification) {
+        // The view controller's own rule for whether a disconnect is its own:
+        // a notification without a scene, or a view controller without one,
+        // counts.
+        guard let disconnecting = notification.object as? UIScene,
+              let hostScene = registrar?.viewController?.viewIfLoaded?.window?.windowScene
+        else {
+            detachFromDart()
+            return
+        }
+        if disconnecting === hostScene {
+            detachFromDart()
+        }
+    }
+}
+#endif
+
 /// Receives the WebRTC audio device module's engine-lifecycle callbacks and,
 /// on iOS, drives the audio session: configure + activate when the engine
 /// enables, deactivate when it disables. Replaces the old track-counting
@@ -1080,9 +1156,17 @@ class LKAudioEngineObserver: NSObject, RTCAudioDeviceModuleDelegate {
         FlutterWebRTCPlugin.sharedSingleton()?.audioDeviceModuleDidUpdateDevices(audioDeviceModule)
     }
 
+    /// Stops engine-state notifications once the Flutter engine has torn down
+    /// its shell. Main thread only, like every other access to `channel`.
+    func detachChannel() {
+        channel = nil
+    }
+
     private func notifyEngineState(isPlayoutEnabled: Bool, isRecordingEnabled: Bool) {
-        guard let channel = channel else { return }
-        DispatchQueue.main.async {
+        // Read the channel at delivery on the main thread, not here on WebRTC's
+        // worker thread, so a detach between the two drops the notification.
+        DispatchQueue.main.async { [weak self] in
+            guard let channel = self?.channel else { return }
             channel.invokeMethod("onAudioEngineState", arguments: [
                 "isPlayoutEnabled": isPlayoutEnabled,
                 "isRecordingEnabled": isRecordingEnabled,

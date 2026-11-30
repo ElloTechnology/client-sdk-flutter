@@ -1,0 +1,1 @@
+patch type="fixed" "iOS: stop audio visualizers, audio renderers and engine-state notifications when the Flutter engine tears down, so their queued sends no longer crash the app on termination or scene disconnect"
