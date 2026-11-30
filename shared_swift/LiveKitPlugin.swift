@@ -908,8 +908,8 @@ extension LiveKitPlugin {
                            name: UIApplication.willTerminateNotification,
                            object: nil)
         center.addObserver(self,
-                           selector: #selector(engineHostSceneWillDisconnect(_:)),
-                           name: UIScene.willDisconnectNotification,
+                           selector: #selector(engineHostSceneDidDisconnect(_:)),
+                           name: UIScene.didDisconnectNotification,
                            object: nil)
     }
 
@@ -917,7 +917,7 @@ extension LiveKitPlugin {
         detachFromDart()
     }
 
-    @objc private func engineHostSceneWillDisconnect(_ notification: Notification) {
+    @objc private func engineHostSceneDidDisconnect(_ notification: Notification) {
         // The view controller's own rule for whether a disconnect is its own:
         // a notification without a scene, or a view controller without one,
         // counts.
