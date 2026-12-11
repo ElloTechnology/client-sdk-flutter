@@ -46,18 +46,15 @@ class TrackBitrateInfo {
   rtc.RTCRtpTransceiver? transceiver;
   String codec;
   int maxbr;
-  TrackBitrateInfo({
-    required this.cid,
-    required this.transceiver,
-    required this.codec,
-    required this.maxbr,
-  });
+  TrackBitrateInfo({required this.cid, required this.transceiver, required this.codec, required this.maxbr});
 }
 
 typedef TransportOnOffer = void Function(rtc.RTCSessionDescription offer);
 typedef TransportOnNegotiationFailed = void Function(Object error, StackTrace stackTrace);
-typedef PeerConnectionCreate = Future<rtc.RTCPeerConnection> Function(Map<String, dynamic> configuration,
-    [Map<String, dynamic> constraints]);
+typedef PeerConnectionCreate = Future<rtc.RTCPeerConnection> Function(
+  Map<String, dynamic> configuration, [
+  Map<String, dynamic> constraints,
+]);
 
 /// a wrapper around PeerConnection
 class Transport extends Disposable {
@@ -111,8 +108,11 @@ class Transport extends Disposable {
     });
   }
 
-  static Future<Transport> create(PeerConnectionCreate peerConnectionCreate,
-      {RTCConfiguration? rtcConfig, required ConnectOptions connectOptions}) async {
+  static Future<Transport> create(
+    PeerConnectionCreate peerConnectionCreate, {
+    RTCConfiguration? rtcConfig,
+    required ConnectOptions connectOptions,
+  }) async {
     rtcConfig ??= const RTCConfiguration();
     logger.fine('[PCTransport] creating ${rtcConfig.toMap()}');
     final pc = await peerConnectionCreate(rtcConfig.toMap());
@@ -142,6 +142,45 @@ class Transport extends Disposable {
       logger.warning('[$objectId] negotiation failed with error: $error', error, stackTrace);
       onNegotiationFailed?.call(error, stackTrace);
     }
+  }
+
+  /// Applies [configuration] to the underlying peer connection.
+  ///
+  /// Returns `false` when this transport is already disposed or its peer
+  /// connection is closed, so callers attempting an in-place resume can
+  /// escalate to a full reconnect instead of letting a closed-connection
+  /// error escape.
+  Future<bool> setConfiguration(Map<String, dynamic> configuration) async {
+    if (isDisposed) {
+      logger.warning('[$objectId] setConfiguration() already disposed');
+      return false;
+    }
+
+    rtc.RTCSignalingState? signalingState;
+    try {
+      signalingState = await pc.getSignalingState();
+    } catch (err) {
+      if (isDisposed) {
+        logger.warning('[$objectId] setConfiguration() aborted by disposal: $err');
+        return false;
+      }
+      logger.warning('[$objectId] getSignalingState() failed before setConfiguration: $err');
+      return false;
+    }
+
+    if (isDisposed || signalingState == rtc.RTCSignalingState.RTCSignalingStateClosed) {
+      logger.warning('[$objectId] setConfiguration() skipped: disposed=$isDisposed, signalingState=$signalingState');
+      return false;
+    }
+
+    try {
+      await pc.setConfiguration(configuration);
+    } catch (err) {
+      logger.warning('[$objectId] setConfiguration() failed with error: $err');
+      return false;
+    }
+
+    return true;
   }
 
   Future<void> setRemoteDescription(rtc.RTCSessionDescription sd) async {
@@ -339,10 +378,7 @@ class Transport extends Disposable {
     }
 
     if (!ddFound) {
-      ext?.add({
-        'value': maxID + 1,
-        'uri': ddExtensionURI,
-      });
+      ext?.add({'value': maxID + 1, 'uri': ddExtensionURI});
     }
 
     return ddFound;

@@ -1,0 +1,1 @@
+patch type="fixed" "Guard reconnect setConfiguration against closed or disposed peer connections and escalate to full reconnect"
