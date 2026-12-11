@@ -144,6 +144,47 @@ class Transport extends Disposable {
     }
   }
 
+  /// Applies [configuration] to the underlying peer connection.
+  ///
+  /// Returns `false` when this transport is already disposed or its peer
+  /// connection is closed, so callers attempting an in-place resume can
+  /// escalate to a full reconnect instead of letting a closed-connection
+  /// error escape.
+  Future<bool> setConfiguration(Map<String, dynamic> configuration) async {
+    if (isDisposed) {
+      logger.warning('[$objectId] setConfiguration() already disposed');
+      return false;
+    }
+
+    rtc.RTCSignalingState? signalingState;
+    try {
+      signalingState = await pc.getSignalingState();
+    } catch (err) {
+      if (isDisposed) {
+        logger.warning('[$objectId] setConfiguration() aborted by disposal: $err');
+        return false;
+      }
+      logger.warning('[$objectId] getSignalingState() failed before setConfiguration: $err');
+      return false;
+    }
+
+    if (isDisposed || signalingState == rtc.RTCSignalingState.RTCSignalingStateClosed) {
+      logger.warning(
+        '[$objectId] setConfiguration() skipped: disposed=$isDisposed, signalingState=$signalingState',
+      );
+      return false;
+    }
+
+    try {
+      await pc.setConfiguration(configuration);
+    } catch (err) {
+      logger.warning('[$objectId] setConfiguration() failed with error: $err');
+      return false;
+    }
+
+    return true;
+  }
+
   Future<void> setRemoteDescription(rtc.RTCSessionDescription sd) async {
     if (isDisposed) {
       logger.warning('[$objectId] setRemoteDescription() already disposed');

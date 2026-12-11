@@ -1232,12 +1232,36 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
     }
   }
 
+  Future<bool> _hasUnavailablePeerConnection() async {
+    for (final transport in [publisher, subscriber]) {
+      if (transport == null) continue;
+      if (transport.isDisposed) return true;
+      try {
+        final state = await transport.pc.getSignalingState();
+        if (transport.isDisposed || state == rtc.RTCSignalingState.RTCSignalingStateClosed) {
+          return true;
+        }
+      } catch (err) {
+        logger.warning('[$objectId] getSignalingState() failed before resume: $err');
+        return true;
+      }
+    }
+    return false;
+  }
+
   Future<void> resumeConnection(
     ClientDisconnectReason reason, {
     lk_models.ReconnectReason? reconnectReason,
   }) async {
     if (_isClosed) {
       return;
+    }
+
+    if (await _hasUnavailablePeerConnection()) {
+      if (_isClosed || isDisposed) {
+        return;
+      }
+      throw MediaConnectException('resumeConnection: peer connection is closed or disposed');
     }
 
     events.emit(const EngineResumingEvent());
@@ -1431,6 +1455,11 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
       events.emit(EngineJoinResponseEvent(response: event.response));
     })
     ..on<SignalReconnectResponseEvent>((event) async {
+      if (_isClosed || isDisposed) {
+        logger.fine('Ignoring ReconnectResponse: engine closed/disposed');
+        return;
+      }
+
       final iceServersFromServer = event.response.iceServers.map((e) => e.toSDKType()).toList();
 
       if (iceServersFromServer.isNotEmpty) {
@@ -1448,8 +1477,32 @@ class Engine extends Disposable with EventsEmittable<EngineEvent> {
           serverResponseForceRelay: event.response.clientConfiguration.forceRelay,
           serverProvidedIceServers: _serverProvidedIceServers);
 
-      await publisher?.pc.setConfiguration(rtcConfiguration.toMap());
-      await subscriber?.pc.setConfiguration(rtcConfiguration.toMap());
+      if (_isClosed || isDisposed) {
+        logger.fine('Aborting ReconnectResponse after _buildRtcConfiguration: engine closed/disposed');
+        return;
+      }
+
+      final configMap = rtcConfiguration.toMap();
+      final pub = publisher;
+      final sub = subscriber;
+      final pubConfigured = pub == null || await pub.setConfiguration(configMap);
+      if (_isClosed || isDisposed) {
+        return;
+      }
+      final subConfigured = sub == null || await sub.setConfiguration(configMap);
+      if (_isClosed || isDisposed) {
+        return;
+      }
+
+      if (!pubConfigured || !subConfigured) {
+        logger.warning(
+          'Handle ReconnectResponse: peer connection unavailable '
+          '(publisherConfigured=$pubConfigured, subscriberConfigured=$subConfigured); '
+          'forcing full reconnect',
+        );
+        fullReconnectOnNext = true;
+        return;
+      }
 
       if (!_subscriberPrimary) {
         await negotiate();
