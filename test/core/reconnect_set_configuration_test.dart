@@ -25,6 +25,7 @@ import 'package:livekit_client/src/core/engine.dart';
 import 'package:livekit_client/src/core/signal_client.dart';
 import 'package:livekit_client/src/internal/events.dart';
 import 'package:livekit_client/src/proto/livekit_rtc.pb.dart' as lk_rtc;
+import 'package:livekit_client/src/types/internal.dart';
 
 import '../mock/peerconnection_mock.dart';
 import '../mock/websocket_mock.dart';
