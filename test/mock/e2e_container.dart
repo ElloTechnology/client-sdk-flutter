@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:fixnum/fixnum.dart';
@@ -20,6 +21,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart' show RTCDataChannelMessage;
 import 'package:livekit_client/livekit_client.dart';
 import 'package:livekit_client/src/core/engine.dart';
 import 'package:livekit_client/src/core/signal_client.dart';
+import 'package:livekit_client/src/core/transport.dart' show PeerConnectionCreate;
 import 'package:livekit_client/src/proto/livekit_models.pb.dart' as lk_models;
 import 'package:livekit_client/src/proto/livekit_rtc.pb.dart' as lk_rtc;
 import '../core/signal_client_test.dart';
@@ -37,14 +39,17 @@ class E2EContainer {
   /// since [connectRoom] returned. Populated only when [captureOutbound] is true.
   final List<lk_models.DataPacket> capturedDataPackets = [];
 
-  E2EContainer() {
+  E2EContainer({
+    RoomOptions roomOptions = const RoomOptions(),
+    PeerConnectionCreate peerConnectionCreate = MockPeerConnection.create,
+  }) {
     wsConnector = MockWebSocketConnector();
     client = SignalClient(wsConnector.connect);
     engine = Engine(
       connectOptions: const ConnectOptions(),
-      roomOptions: const RoomOptions(),
+      roomOptions: roomOptions,
       signalClient: client,
-      peerConnectionCreate: MockPeerConnection.create,
+      peerConnectionCreate: peerConnectionCreate,
     );
     room = Room(engine: engine);
   }
@@ -58,13 +63,21 @@ class E2EContainer {
   /// that value (used to exercise v1 vs v2 caller paths in self-loop tests).
   /// When [captureOutbound] is true, all DataPackets sent over the reliable
   /// data channel are recorded in [capturedDataPackets].
-  Future<void> connectRoom({int? localClientProtocol, bool captureOutbound = false}) async {
-    final connectFuture = room.connect(exampleUri, token);
-    Future.delayed(const Duration(milliseconds: 1), () {
-      final resp = _buildJoinResponse(localClientProtocol);
-      wsConnector.onData(resp.writeToBuffer());
-      wsConnector.onData(offerResponse.writeToBuffer());
-    });
+  Future<void> connectRoom({
+    int? localClientProtocol,
+    bool captureOutbound = false,
+    ConnectOptions? connectOptions,
+    @Deprecated('mirrors the deprecated Room.connect parameter') RoomOptions? roomOptions,
+    lk_models.ClientConfiguration? clientConfiguration,
+  }) async {
+    final connectFuture = room.connect(
+      exampleUri,
+      token,
+      connectOptions: connectOptions,
+      // ignore: deprecated_member_use_from_same_package
+      roomOptions: roomOptions,
+    );
+    unawaited(answerJoin(localClientProtocol: localClientProtocol, clientConfiguration: clientConfiguration));
 
     await connectFuture;
 
@@ -100,20 +113,42 @@ class E2EContainer {
     }
   }
 
-  lk_rtc.SignalResponse _buildJoinResponse(int? localClientProtocol) {
-    if (localClientProtocol == null) {
+  /// Answer the signal connection the SDK just opened the way the server does
+  /// for a (re)join: a `JoinResponse` followed by the subscriber offer. Used by
+  /// [connectRoom] and by tests that drive a full reconnect.
+  Future<void> answerJoin({
+    int? localClientProtocol,
+    lk_models.ClientConfiguration? clientConfiguration,
+  }) async {
+    // Give the SDK a tick to start waiting for the join response.
+    await Future<void>.delayed(const Duration(milliseconds: 1));
+    final resp = _buildJoinResponse(localClientProtocol, clientConfiguration);
+    wsConnector.onData(resp.writeToBuffer());
+    wsConnector.onData(offerResponse.writeToBuffer());
+  }
+
+  lk_rtc.SignalResponse _buildJoinResponse(
+    int? localClientProtocol,
+    lk_models.ClientConfiguration? clientConfiguration,
+  ) {
+    if (localClientProtocol == null && clientConfiguration == null) {
       return joinResponse;
     }
-    final localInfo = localParticipantData.deepCopy()..clientProtocol = localClientProtocol;
-    return lk_rtc.SignalResponse(
-      join: lk_rtc.JoinResponse(
-        room: lk_models.Room(name: 'room_name', sid: 'room_sid'),
-        participant: localInfo,
-        subscriberPrimary: true,
-        serverVersion: '99.999',
-        serverInfo: lk_models.ServerInfo(version: '1.8.0'),
-      ),
+    final localInfo = localParticipantData.deepCopy();
+    if (localClientProtocol != null) {
+      localInfo.clientProtocol = localClientProtocol;
+    }
+    final join = lk_rtc.JoinResponse(
+      room: lk_models.Room(name: 'room_name', sid: 'room_sid'),
+      participant: localInfo,
+      subscriberPrimary: true,
+      serverVersion: '99.999',
+      serverInfo: lk_models.ServerInfo(version: '1.8.0'),
     );
+    if (clientConfiguration != null) {
+      join.clientConfiguration = clientConfiguration;
+    }
+    return lk_rtc.SignalResponse(join: join);
   }
 
   void _installOutboundCapture() {
@@ -140,6 +175,7 @@ class E2EContainer {
     String identity, {
     int? clientProtocol,
     String? sid,
+    List<lk_models.ClientInfo_Capability> capabilities = const [],
   }) async {
     clientProtocol ??= ClientProtocolVersion.current.toIntValue();
     final info = lk_models.ParticipantInfo(
@@ -147,6 +183,7 @@ class E2EContainer {
       identity: identity,
       state: lk_models.ParticipantInfo_State.ACTIVE,
       clientProtocol: clientProtocol,
+      capabilities: capabilities,
     );
     final resp = lk_rtc.SignalResponse(
       update: lk_rtc.ParticipantUpdate(participants: [info]),
@@ -185,11 +222,13 @@ class E2EContainer {
   }
 
   void simulateInboundRpcAck(String fromIdentity, String requestId) {
-    deliverInboundDataPacket(lk_models.DataPacket(
-      kind: lk_models.DataPacket_Kind.RELIABLE,
-      participantIdentity: fromIdentity,
-      rpcAck: lk_models.RpcAck(requestId: requestId),
-    ));
+    deliverInboundDataPacket(
+      lk_models.DataPacket(
+        kind: lk_models.DataPacket_Kind.RELIABLE,
+        participantIdentity: fromIdentity,
+        rpcAck: lk_models.RpcAck(requestId: requestId),
+      ),
+    );
   }
 
   void simulateInboundRpcResponse(
@@ -198,15 +237,17 @@ class E2EContainer {
     String? payload,
     lk_models.RpcError? error,
   }) {
-    deliverInboundDataPacket(lk_models.DataPacket(
-      kind: lk_models.DataPacket_Kind.RELIABLE,
-      participantIdentity: fromIdentity,
-      rpcResponse: lk_models.RpcResponse(
-        requestId: requestId,
-        payload: error == null ? payload : null,
-        error: error,
+    deliverInboundDataPacket(
+      lk_models.DataPacket(
+        kind: lk_models.DataPacket_Kind.RELIABLE,
+        participantIdentity: fromIdentity,
+        rpcResponse: lk_models.RpcResponse(
+          requestId: requestId,
+          payload: error == null ? payload : null,
+          error: error,
+        ),
       ),
-    ));
+    );
   }
 
   /// Simulate a v2 RPC response data stream from [fromIdentity] for [requestId].
@@ -267,28 +308,34 @@ class E2EContainer {
       attributes: attributes.entries,
       textHeader: lk_models.DataStream_TextHeader(),
     );
-    deliverInboundDataPacket(lk_models.DataPacket(
-      kind: lk_models.DataPacket_Kind.RELIABLE,
-      participantIdentity: fromIdentity,
-      streamHeader: header,
-    ));
+    deliverInboundDataPacket(
+      lk_models.DataPacket(
+        kind: lk_models.DataPacket_Kind.RELIABLE,
+        participantIdentity: fromIdentity,
+        streamHeader: header,
+      ),
+    );
 
     final chunk = lk_models.DataStream_Chunk(
       streamId: streamId,
       chunkIndex: Int64(0),
       content: Uint8List.fromList(body.codeUnits),
     );
-    deliverInboundDataPacket(lk_models.DataPacket(
-      kind: lk_models.DataPacket_Kind.RELIABLE,
-      participantIdentity: fromIdentity,
-      streamChunk: chunk,
-    ));
+    deliverInboundDataPacket(
+      lk_models.DataPacket(
+        kind: lk_models.DataPacket_Kind.RELIABLE,
+        participantIdentity: fromIdentity,
+        streamChunk: chunk,
+      ),
+    );
 
     final trailer = lk_models.DataStream_Trailer(streamId: streamId);
-    deliverInboundDataPacket(lk_models.DataPacket(
-      kind: lk_models.DataPacket_Kind.RELIABLE,
-      participantIdentity: fromIdentity,
-      streamTrailer: trailer,
-    ));
+    deliverInboundDataPacket(
+      lk_models.DataPacket(
+        kind: lk_models.DataPacket_Kind.RELIABLE,
+        participantIdentity: fromIdentity,
+        streamTrailer: trailer,
+      ),
+    );
   }
 }

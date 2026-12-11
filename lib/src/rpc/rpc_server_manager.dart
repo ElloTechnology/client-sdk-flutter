@@ -23,6 +23,7 @@ import '../proto/livekit_models.pb.dart' as lk_models;
 import '../types/data_stream.dart';
 import '../types/other.dart';
 import '../types/rpc.dart';
+import 'rpc_utils.dart';
 
 /// Handler-side RPC dispatcher. Owns the registered-method map and routes incoming
 /// requests (v1 packets and v2 data streams) to user handlers, choosing the response
@@ -161,19 +162,22 @@ class RpcServerManager {
     RpcError? responseError;
 
     try {
-      final response = await handler(RpcInvocationData(
-        requestId: requestId,
-        callerIdentity: callerIdentity,
-        payload: payload,
-        responseTimeoutMs: responseTimeoutMs.toInt(),
-      ));
+      final response = await handler(
+        RpcInvocationData(
+          requestId: requestId,
+          callerIdentity: callerIdentity,
+          payload: payload,
+          responseTimeoutMs: responseTimeoutMs.toInt(),
+        ),
+      );
       responsePayload = response;
     } catch (error) {
       if (error is RpcError) {
         responseError = error;
       } else {
         logger.warning(
-            'Uncaught error returned by RPC handler for $method. Returning RpcError.applicationError instead. $error');
+          'Uncaught error returned by RPC handler for $method. Returning RpcError.applicationError instead. $error',
+        );
         responseError = RpcError(code: RpcError.applicationError, message: error.toString());
       }
     }
@@ -278,11 +282,13 @@ class RpcServerManager {
       logger.warning('Cannot send v2 RPC response: no local participant');
       return;
     }
-    final writer = await local.streamText(StreamTextOptions(
-      topic: kRpcResponseTopic,
-      destinationIdentities: [callerIdentity],
-      attributes: {kRpcAttrRequestId: requestId},
-    ));
+    final writer = await local.streamText(
+      StreamTextOptions(
+        topic: kRpcResponseTopic,
+        destinationIdentities: [callerIdentity],
+        attributes: {kRpcAttrRequestId: requestId},
+      ),
+    );
     await writer.write(payload);
     await writer.close();
   }
@@ -293,14 +299,11 @@ class RpcServerManager {
     final originalMessage = error.message;
     final originalData = error.data;
 
-    final truncatedMessage = originalMessage.length > kRpcMaxPayloadBytes
-        ? originalMessage.substring(0, kRpcMaxPayloadBytes)
-        : originalMessage;
+    final truncatedMessage = truncateBytes(originalMessage, kRpcMaxPayloadBytes);
 
     String? truncatedData;
     if (originalData != null) {
-      truncatedData =
-          originalData.length > kRpcMaxPayloadBytes ? originalData.substring(0, kRpcMaxPayloadBytes) : originalData;
+      truncatedData = truncateBytes(originalData, kRpcMaxPayloadBytes);
     }
 
     if (truncatedMessage.length != originalMessage.length ||

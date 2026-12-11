@@ -17,13 +17,13 @@ import 'dart:typed_data' show Uint8List;
 
 import 'package:collection/collection.dart';
 import 'package:meta/meta.dart';
+import 'package:synchronized/synchronized.dart' as sync;
 
 import '../audio/audio_manager.dart';
 import '../core/signal_client.dart';
+import '../data_stream/data_streams.dart';
 import '../data_stream/errors.dart';
-import '../data_stream/stream_reader.dart';
 import '../e2ee/e2ee_manager.dart';
-import '../e2ee/options.dart';
 import '../events.dart';
 import '../exceptions.dart';
 import '../extensions.dart';
@@ -44,7 +44,6 @@ import '../support/disposable.dart';
 import '../support/http_client.dart';
 import '../support/platform.dart';
 import '../support/region_url_provider.dart';
-import '../support/websocket.dart' show WebSocketException;
 import '../track/audio_management.dart';
 import '../track/local/audio.dart';
 import '../track/local/video.dart';
@@ -110,8 +109,13 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   int? get lastPostSendBufferedAmount => engine.lastPostSendBufferedAmount;
 
   final ParticipantCollection<RemoteParticipant> _remoteParticipants = ParticipantCollection();
-  UnmodifiableMapView<String, RemoteParticipant> get remoteParticipants =>
-      UnmodifiableMapView(_remoteParticipants.byIdentity);
+
+  // Remote participant creation and updates await between reading and
+  // writing participant state, so overlapping signal events must not
+  // interleave.
+  final _participantUpdateLock = sync.Lock();
+
+  UnmodifiableMapView<String, RemoteParticipant> get remoteParticipants => _remoteParticipants.byIdentity;
 
   /// the current participant
   LocalParticipant? get localParticipant => _localParticipant;
@@ -145,6 +149,12 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
   lk_models.Room? _roomInfo;
 
+  // Pending getSid() waiters, completed with '' at disposal so a Room.dispose
+  // without a disconnect event can't leave them hanging. Tracked as a field
+  // (and drained by the constructor's dispose routine) so repeated getSid()
+  // calls don't accumulate per-call onDispose closures.
+  final Set<Completer<String>> _pendingSidCompleters = {};
+
   /// a list of participants that are actively speaking, including local participant.
   UnmodifiableListView<Participant> get activeSpeakers => UnmodifiableListView<Participant>(_activeSpeakers);
   List<Participant> _activeSpeakers = [];
@@ -153,10 +163,27 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   final Engine engine;
   // suppport for multiple event listeners
   late final EventsListener<EngineEvent> _engineListener;
+
+  // true while disconnect() is tearing the room down itself
+  bool _disconnecting = false;
   //
   late EventsListener<SignalEvent> _signalListener;
 
   RegionUrlProvider? _regionUrlProvider;
+
+  /// True while [connect] is running. A failed attempt tears the engine down
+  /// and reports a disconnect before [connect] retries another region, and
+  /// that cleanup must not throw away state the retry still needs.
+  bool _connectInProgress = false;
+
+  /// Lets tests install a provider with known regions, so a failover can be
+  /// exercised without reaching a real LiveKit Cloud endpoint.
+  @internal
+  @visibleForTesting
+  set regionUrlProviderForTesting(RegionUrlProvider? provider) {
+    _regionUrlProvider = provider;
+  }
+
   String? _regionUrl;
 
   // Agents
@@ -166,13 +193,12 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   late final RpcClientManager _rpcClientManager;
   late final RpcServerManager _rpcServerManager;
 
-  final Map<String, DataStreamController<lk_models.DataStream_Chunk>> _byteStreamControllers = {};
-
-  final Map<String, DataStreamController<lk_models.DataStream_Chunk>> _textStreamControllers = {};
-
-  final Map<String, ByteStreamHandler> _byteStreamHandlers = {};
-
-  final Map<String, TextStreamHandler> _textStreamHandlers = {};
+  /// Owns the data-stream subsystem: the topic registry, the send path and inbound routing. On
+  /// native this is backed by the Rust core (data streams v2); on web by the original Dart
+  /// implementation. Created eagerly below so there is exactly one for the room's lifetime, and it
+  /// survives disconnect so handler registrations outlive a reconnect.
+  @internal
+  late final DataStreams dataStreams;
 
   @internal
   late final PreConnectAudioBuffer preConnectAudioBuffer;
@@ -189,25 +215,28 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   // getter would surprise SDK consumers — filter them out here.
   @internal
   Map<String, TextStreamHandler> get textStreamHandlers => Map.fromEntries(
-        _textStreamHandlers.entries.where(
-          (e) => e.key != kRpcRequestTopic && e.key != kRpcResponseTopic,
-        ),
-      );
+    dataStreams.textStreamHandlers.entries.where(
+      (e) => e.key != kRpcRequestTopic && e.key != kRpcResponseTopic,
+    ),
+  );
 
   @internal
-  Map<String, ByteStreamHandler> get byteStreamHandlers => _byteStreamHandlers;
+  Map<String, ByteStreamHandler> get byteStreamHandlers => dataStreams.byteStreamHandlers;
 
   Room({
     @Deprecated('deprecated, please use connectOptions in room.connect()')
     ConnectOptions connectOptions = const ConnectOptions(),
     RoomOptions roomOptions = const RoomOptions(),
     Engine? engine,
-  }) : engine = engine ??
-            Engine(
-              connectOptions: connectOptions,
-              roomOptions: roomOptions,
-            ) {
+  }) : engine =
+           engine ??
+           Engine(
+             connectOptions: connectOptions,
+             roomOptions: roomOptions,
+           ) {
     //
+    dataStreams = createDataStreams(this);
+
     // These carry detached SDK engine and signal handling. Expected transient
     // timeouts are reported here; other failures reach the host zone.
     _engineListener = this.engine.createListener(containError: isTransientEventHandlerError);
@@ -239,10 +268,18 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     preConnectAudioBuffer = PreConnectAudioBuffer(this);
 
     onDispose(() async {
+      // complete pending getSid() waiters so they don't hang on teardown
+      for (final completer in _pendingSidCompleters) {
+        if (!completer.isCompleted) {
+          completer.complete('');
+        }
+      }
+      _pendingSidCompleters.clear();
       // clean up routine
       await _cleanUp();
       // reject any in-flight RPC calls
       _rpcClientManager.dispose();
+      await dataStreams.dispose();
       // dispose preConnectAudioBuffer
       await preConnectAudioBuffer.dispose();
       // dispose events
@@ -256,6 +293,13 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       // dispose the engine
       await this.engine.dispose();
     });
+  }
+
+  @override
+  Future<bool> dispose() {
+    // Room cleanup tears down transports before Engine.dispose() is reached.
+    engine.markClosed();
+    return super.dispose();
   }
 
   /// prepareConnection should be called as soon as the page is loaded, in order
@@ -297,21 +341,28 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     @Deprecated('deprecated, please use roomOptions in Room constructor') RoomOptions? roomOptions,
     FastConnectOptions? fastConnectOptions,
   }) async {
-    var roomOptions = this.roomOptions;
-    if (lkPlatformIs(PlatformType.web) && (roomOptions.networkOptions.certificatePinning?.isEnabled ?? false)) {
-      throw UnsupportedError('Certificate pinning is not supported on Flutter web, '
-          'remove certificatePinning from NetworkOptions when targeting web');
+    var effectiveRoomOptions = roomOptions ?? this.roomOptions;
+    if (lkPlatformIs(PlatformType.web) &&
+        (effectiveRoomOptions.networkOptions.certificatePinning?.isEnabled ?? false)) {
+      throw UnsupportedError(
+        'Certificate pinning is not supported on Flutter web, '
+        'remove certificatePinning from NetworkOptions when targeting web',
+      );
     }
     connectOptions ??= ConnectOptions();
     _pendingTrackQueue.updateTtl(connectOptions.timeouts.subscribe);
     // ignore: deprecated_member_use_from_same_package
-    if ((roomOptions.encryption != null || roomOptions.e2eeOptions != null) && engine.e2eeManager == null) {
+    if ((effectiveRoomOptions.encryption != null || effectiveRoomOptions.e2eeOptions != null) &&
+        engine.e2eeManager == null) {
       if (!lkPlatformSupportsE2EE()) {
         throw LiveKitE2EEException('E2EE is not supported on this platform');
       }
       // ignore: deprecated_member_use_from_same_package
-      final e2eeOptions = roomOptions.encryption ?? roomOptions.e2eeOptions;
-      _e2eeManager = E2EEManager(e2eeOptions!.keyProvider, dcEncryptionEnabled: roomOptions.encryption != null);
+      final e2eeOptions = effectiveRoomOptions.encryption ?? effectiveRoomOptions.e2eeOptions;
+      _e2eeManager = E2EEManager(
+        e2eeOptions!.keyProvider,
+        dcEncryptionEnabled: effectiveRoomOptions.encryption != null,
+      );
       await _e2eeManager!.setup(this);
       engine.setE2eeManager(_e2eeManager);
     } else {
@@ -320,8 +371,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
     if (_e2eeManager != null) {
       // Disable backup codec when e2ee is enabled
-      roomOptions = roomOptions.copyWith(
-        defaultVideoPublishOptions: roomOptions.defaultVideoPublishOptions.copyWith(
+      effectiveRoomOptions = effectiveRoomOptions.copyWith(
+        defaultVideoPublishOptions: effectiveRoomOptions.defaultVideoPublishOptions.copyWith(
           backupVideoCodec: const BackupVideoCodec(enabled: false),
         ),
       );
@@ -333,25 +384,34 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     }
     if (isCloudUrl(Uri.parse(url))) {
       if (_regionUrlProvider == null) {
-        _regionUrlProvider = RegionUrlProvider(url: url, token: token, networkOptions: roomOptions.networkOptions);
+        _regionUrlProvider = RegionUrlProvider(
+          url: url,
+          token: token,
+          networkOptions: effectiveRoomOptions.networkOptions,
+        );
       } else {
         _regionUrlProvider?.updateToken(token);
       }
       // trigger the first fetch without waiting for a response
       // if initial connection fails, this will speed up picking regional url
       // on subsequent runs
-      unawaited(_regionUrlProvider?.fetchRegionSettings().then((settings) {
-        _regionUrlProvider?.setServerReportedRegions(settings);
-      }).catchError((e) {
-        logger.warning('could not fetch region settings $e');
-      }));
+      unawaited(
+        _regionUrlProvider
+            ?.fetchRegionSettings()
+            .then((settings) {
+              _regionUrlProvider?.setServerReportedRegions(settings);
+            })
+            .catchError((e) {
+              logger.warning('could not fetch region settings $e');
+            }),
+      );
     }
 
     // Bridge a legacy RoomOptions speaker preference into the process-wide
     // AudioManager once, on the first connect. Skipping it on a later manual
     // connect of the same Room keeps a runtime speaker change from being
     // reverted. New code should call setSpeakerOutputPreferred directly.
-    final legacySpeakerOn = roomOptions.defaultAudioOutputOptions.speakerOn;
+    final legacySpeakerOn = effectiveRoomOptions.defaultAudioOutputOptions.speakerOn;
     if (legacySpeakerOn != null && !_legacySpeakerBridged && lkPlatformIsMobile()) {
       _legacySpeakerBridged = true;
       await AudioManager.instance.setSpeakerOutputPreferred(legacySpeakerOn);
@@ -361,46 +421,57 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     await NativeAudioManagement.start();
 
     var didConnect = false;
+    _connectInProgress = true;
     try {
       await engine.connect(
         _regionUrl ?? url,
         token,
         connectOptions: connectOptions,
-        roomOptions: roomOptions,
+        roomOptions: effectiveRoomOptions,
         fastConnectOptions: fastConnectOptions,
         regionUrlProvider: _regionUrlProvider,
       );
       didConnect = true;
     } catch (e) {
       logger.warning('could not connect to $url $e');
-      if (_regionUrlProvider != null &&
-          (e is WebSocketException || (e is ConnectException && e.reason != ConnectionErrorReason.NotAllowed))) {
-        String? nextUrl;
+      if (_regionUrlProvider != null && canFailOverToAnotherRegion(e)) {
         try {
-          nextUrl = await _regionUrlProvider!.getNextBestRegionUrl();
-        } catch (error) {
-          if (error is ConnectException && (error.statusCode == 401)) {
+          String? nextUrl;
+          try {
+            nextUrl = await _regionUrlProvider!.getNextBestRegionUrl();
+          } catch (error) {
+            if (error is ConnectException && (error.statusCode == 401)) {
+              rethrow;
+            }
+          }
+          if (nextUrl != null) {
+            logger.fine('Initial connection failed with ConnectionError: $e. Retrying with another region: ${nextUrl}');
+            await engine.connect(
+              nextUrl,
+              token,
+              connectOptions: connectOptions,
+              roomOptions: effectiveRoomOptions,
+              fastConnectOptions: fastConnectOptions,
+              regionUrlProvider: _regionUrlProvider,
+            );
+            didConnect = true;
+          } else {
             rethrow;
           }
-        }
-        if (nextUrl != null) {
-          logger.fine('Initial connection failed with ConnectionError: $e. Retrying with another region: ${nextUrl}');
-          await engine.connect(
-            nextUrl,
-            token,
-            connectOptions: connectOptions,
-            roomOptions: roomOptions,
-            fastConnectOptions: fastConnectOptions,
-            regionUrlProvider: _regionUrlProvider,
-          );
-          didConnect = true;
-        } else {
+        } catch (error) {
+          // The cleanup for the failed attempt left the pre-connect audio
+          // buffer recording for a retry, and no retry connected. Stop it
+          // with the error, the way withPreConnectAudio ends a failed
+          // operation, so the native recorder is stopped as well.
+          await preConnectAudioBuffer.stopRecording(withError: error);
+          await preConnectAudioBuffer.reset();
           rethrow;
         }
       } else {
         rethrow;
       }
     } finally {
+      _connectInProgress = false;
       if (!didConnect) {
         await NativeAudioManagement.stop();
       }
@@ -415,8 +486,10 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     ..on<SignalSubscribedQualityUpdatedEvent>((event) async {
       // Dynacast is off or is unsupported
       if (!roomOptions.dynacast || _serverVersion == '0.15.1') {
-        logger.fine('Received subscribed quality update'
-            ' but Dynacast is off or server version is not supported.');
+        logger.fine(
+          'Received subscribed quality update'
+          ' but Dynacast is off or server version is not supported.',
+        );
         return;
       }
       // Find the publication
@@ -439,18 +512,23 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         }
       } else if (event.subscribedQualities.isNotEmpty) {
         final videoTrack = publication.track as LocalVideoTrack;
-        await videoTrack.setPublishingLayers(videoTrack, event.subscribedQualities,
-            isSVC: isSVCCodec(videoTrack.codec ?? ''));
+        await videoTrack.setPublishingLayers(
+          videoTrack,
+          event.subscribedQualities,
+          isSVC: isSVCCodec(videoTrack.codec ?? ''),
+        );
       }
     })
     ..on<SignalSubscriptionPermissionUpdateEvent>((event) async {
-      logger.fine('SignalSubscriptionPermissionUpdateEvent '
-          'participantSid:${event.participantSid} '
-          'trackSid:${event.trackSid} '
-          'allowed:${event.allowed}');
+      logger.fine(
+        'SignalSubscriptionPermissionUpdateEvent '
+        'participantSid:${event.participantSid} '
+        'trackSid:${event.trackSid} '
+        'allowed:${event.allowed}',
+      );
 
       // find participant
-      final participant = _remoteParticipants.bySid[event.participantSid];
+      final participant = _remoteParticipants.findBySid(event.participantSid);
       if (participant == null) {
         return;
       }
@@ -461,11 +539,13 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       }
       //
       await publication.updateSubscriptionAllowed(event.allowed);
-      emitWhenConnected(TrackSubscriptionPermissionChangedEvent(
-        participant: participant,
-        publication: publication,
-        state: publication.subscriptionState,
-      ));
+      emitWhenConnected(
+        TrackSubscriptionPermissionChangedEvent(
+          participant: participant,
+          publication: publication,
+          state: publication.subscriptionState,
+        ),
+      );
     })
     ..on<SignalRoomUpdateEvent>((event) async => _applyRoomUpdate(event.room))
     ..on<SignalRemoteMuteTrackEvent>((event) async {
@@ -494,15 +574,17 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       _serverVersion = event.response.serverVersion;
       _serverRegion = event.response.serverRegion;
 
-      logger.fine('[Engine] Received JoinResponse, '
-          'serverVersion: ${event.response.serverVersion}');
+      logger.fine(
+        '[Engine] Received JoinResponse, '
+        'serverVersion: ${event.response.serverVersion}',
+      );
 
       _localParticipant ??= await LocalParticipant.createFromInfo(
         room: this,
         info: event.response.participant,
       );
 
-      if (engine.fullReconnectOnNext) {
+      if (engine.isFullReconnectInProgress) {
         await _localParticipant!.updateFromInfo(event.response.participant);
       }
 
@@ -517,7 +599,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
       if (connectOptions.protocolVersion.index >= ProtocolVersion.v8.index &&
           engine.fastConnectOptions != null &&
-          !engine.fullReconnectOnNext) {
+          !engine.isFullReconnectInProgress) {
         final options = engine.fastConnectOptions!;
 
         final audio = options.microphone;
@@ -526,11 +608,15 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         // Only enable microphone if preconnect buffer is not active
         if (audioEnabled && !preConnectAudioBuffer.isRecording) {
           if (audio.track != null) {
-            await _localParticipant!.publishAudioTrack(audio.track as LocalAudioTrack,
-                publishOptions: roomOptions.defaultAudioPublishOptions);
+            await _localParticipant!.publishAudioTrack(
+              audio.track as LocalAudioTrack,
+              publishOptions: roomOptions.defaultAudioPublishOptions,
+            );
           } else {
-            await _localParticipant!
-                .setMicrophoneEnabled(true, audioCaptureOptions: roomOptions.defaultAudioCaptureOptions);
+            await _localParticipant!.setMicrophoneEnabled(
+              true,
+              audioCaptureOptions: roomOptions.defaultAudioCaptureOptions,
+            );
           }
         }
 
@@ -538,11 +624,15 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         final bool videoEnabled = video.enabled == true || video.track != null;
         if (videoEnabled) {
           if (video.track != null) {
-            await _localParticipant!.publishVideoTrack(video.track as LocalVideoTrack,
-                publishOptions: roomOptions.defaultVideoPublishOptions);
+            await _localParticipant!.publishVideoTrack(
+              video.track as LocalVideoTrack,
+              publishOptions: roomOptions.defaultVideoPublishOptions,
+            );
           } else {
-            await _localParticipant!
-                .setCameraEnabled(true, cameraCaptureOptions: roomOptions.defaultCameraCaptureOptions);
+            await _localParticipant!.setCameraEnabled(
+              true,
+              cameraCaptureOptions: roomOptions.defaultCameraCaptureOptions,
+            );
           }
         }
 
@@ -550,19 +640,32 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         final bool screenEnabled = screen.enabled == true || screen.track != null;
         if (screenEnabled) {
           if (screen.track != null) {
-            await _localParticipant!.publishVideoTrack(screen.track as LocalVideoTrack,
-                publishOptions: roomOptions.defaultVideoPublishOptions);
+            await _localParticipant!.publishVideoTrack(
+              screen.track as LocalVideoTrack,
+              publishOptions: roomOptions.defaultVideoPublishOptions,
+            );
           } else {
-            await _localParticipant!
-                .setScreenShareEnabled(true, screenShareCaptureOptions: roomOptions.defaultScreenShareCaptureOptions);
+            await _localParticipant!.setScreenShareEnabled(
+              true,
+              screenShareCaptureOptions: roomOptions.defaultScreenShareCaptureOptions,
+            );
           }
         }
       }
 
-      for (final info in event.response.otherParticipants) {
-        logger.fine('Creating RemoteParticipant: sid = ${info.sid}(identity:${info.identity}) '
-            'tracks:${info.tracks.map((e) => e.sid)}');
-        await _getOrCreateRemoteParticipant(info);
+      final joinedParticipants = await _participantUpdateLock.synchronized(() async {
+        final participants = <RemoteParticipant>[];
+        for (final info in event.response.otherParticipants) {
+          logger.fine(
+            'Creating RemoteParticipant: sid = ${info.sid}(identity:${info.identity}) '
+            'tracks:${info.tracks.map((e) => e.sid)}',
+          );
+          participants.add((await _getOrCreateRemoteParticipant(info)).participant);
+        }
+        return participants;
+      });
+      for (final participant in joinedParticipants) {
+        await _flushPendingTracks(participant: participant);
       }
 
       if (e2eeManager != null && event.response.sifTrailer.isNotEmpty) {
@@ -603,6 +706,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     ..on<EngineRestartedEvent>((event) async {
       // re-publish all tracks
       await localParticipant?.rePublishAllTracks();
+      // The room may have closed or started another reconnect while the tracks were republished.
+      if (engine.isClosed || connectionState != ConnectionState.connected) return;
 
       for (var participant in _remoteParticipants.toList()) {
         for (var pub in participant.trackPublications.values.toList()) {
@@ -622,16 +727,33 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       await _sendSyncState();
     })
     ..on<EngineAttemptReconnectEvent>((event) async {
-      events.emit(RoomAttemptReconnectEvent(
-        attempt: event.attempt,
-        maxAttemptsRetry: event.maxAttempts,
-        nextRetryDelaysInMs: event.nextRetryDelaysInMs,
-      ));
+      events.emit(
+        RoomAttemptReconnectEvent(
+          attempt: event.attempt,
+          maxAttemptsRetry: event.maxAttempts,
+          nextRetryDelaysInMs: event.nextRetryDelaysInMs,
+        ),
+      );
       notifyListeners();
     })
     ..on<EngineDisconnectedEvent>((event) async {
-      if (!engine.fullReconnectOnNext || event.reason == DisconnectReason.clientInitiated) {
-        await _cleanUp(disposeLocalParticipant: false);
+      // disconnect() tears down and reports the disconnect it started itself
+      if (_disconnecting) return;
+      // Suppress while a full reconnect is either pending or running — the
+      // engine is going to re-establish the session, this is not a real
+      // disconnect. Both flags are needed since the attempt consumes the
+      // pending one when it starts.
+      if ((!engine.fullReconnectOnNext && !engine.isFullReconnectInProgress) ||
+          event.reason == DisconnectReason.clientInitiated) {
+        // A failed first attempt lands here before connect() retries another
+        // region. The pre-connect audio buffer has to survive that, or the
+        // retry connects without ever publishing the microphone. A disconnect
+        // the app asked for is not a retry: it resets the buffer as always, so
+        // nothing is published if that connect still completes.
+        await _cleanUp(
+          disposeLocalParticipant: false,
+          preservePreConnectAudio: _connectInProgress && event.reason != DisconnectReason.clientInitiated,
+        );
         events.emit(RoomDisconnectedEvent(reason: event.reason));
         notifyListeners();
       }
@@ -643,6 +765,15 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         ),
       ),
     )
+    ..on<EngineSubscribedCodecRefreshRequestedEvent>((event) async {
+      if (!roomOptions.dynacast || _serverVersion == '0.15.1') {
+        return;
+      }
+      final publications = localParticipant?.videoTrackPublications.toList() ?? [];
+      for (final publication in publications) {
+        await publication.track?.refreshSubscribedCodecs();
+      }
+    })
     ..on<EngineActiveSpeakersUpdateEvent>((event) => _onEngineActiveSpeakersUpdateEvent(event.speakers))
     ..on<EngineDataPacketReceivedEvent>(_onDataMessageEvent)
     ..on<EngineTranscriptionReceivedEvent>(_onTranscriptionEvent)
@@ -699,7 +830,21 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
         trackSid = streamId;
       }
 
-      final participant = _remoteParticipants.bySid[participantSid];
+      // In single peer connection mode the track id is generated locally, not the
+      // TR_ prefixed sid from the server, so the media section's mid finds the track.
+      if (trackSid == null || !trackSid.startsWith('TR')) {
+        final mapped = await engine.getTrackIdForReceiver(event.receiver);
+        if (mapped != null) {
+          trackSid = mapped;
+        } else {
+          logger.warning(
+            'could not map track ${event.track.id} of participant $participantSid to a track sid, '
+            'stream $streamId',
+          );
+        }
+      }
+
+      final participant = _remoteParticipants.findBySid(participantSid);
       try {
         if (trackSid == null || trackSid.isEmpty) {
           throw TrackSubscriptionExceptionEvent(
@@ -736,18 +881,29 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       }
     });
 
-  /// Disconnects from the room, notifying server of disconnection.
+  /// Leaves the room. Sends a best effort Leave request and returns once the
+  /// engine and the room are torn down, without waiting on the server, so
+  /// connect() may be called again immediately. A call made while another
+  /// disconnect() is tearing down returns at once, without waiting for it.
   Future<void> disconnect() async {
-    final bool isPendingReconnect = engine.isPendingReconnect;
-    if (engine.isClosed && !isPendingReconnect && engine.connectionState == ConnectionState.disconnected) {
+    // A call while a disconnect() is tearing down, from the app or from a
+    // callback that teardown runs, has nothing left to do.
+    if (_disconnecting) return;
+    if (engine.isClosed && !engine.isPendingReconnect && engine.connectionState == ConnectionState.disconnected) {
       logger.warning('Engine is already closed');
       return;
     }
-    await engine.disconnect();
-    if (!isPendingReconnect) {
-      await _engineListener.waitFor<EngineDisconnectedEvent>(duration: const Duration(seconds: 10));
+    _disconnecting = true;
+    try {
+      await engine.disconnect();
+      await _cleanUp();
+    } finally {
+      _disconnecting = false;
     }
-    await _cleanUp();
+    // Reported only once the room is torn down, so a listener that connects
+    // again on this event cannot have its new session cleared by the teardown.
+    events.emit(RoomDisconnectedEvent(reason: DisconnectReason.clientInitiated));
+    notifyListeners();
   }
 
   Future<void> setE2EEEnabled(bool enabled) async {
@@ -786,7 +942,6 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     );
 
     _remoteParticipants.set(result.participant);
-    await _flushPendingTracks(participant: result.participant);
     return result;
   }
 
@@ -824,6 +979,18 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       }
     }
 
+    final updatedParticipants = await _participantUpdateLock.synchronized(() => _applyParticipantUpdates(updates));
+
+    // A pending track can wait for a later update to publish it, so flush
+    // only after the lock is released.
+    for (final participant in updatedParticipants) {
+      await _flushPendingTracks(participant: participant);
+    }
+  }
+
+  /// Returns the remote participants that were created or updated.
+  Future<List<RemoteParticipant>> _applyParticipantUpdates(List<lk_models.ParticipantInfo> updates) async {
+    final updatedParticipants = <RemoteParticipant>[];
     // trigger change notifier only if list of participants membership is changed
     var hasChanged = false;
     for (final info in updates) {
@@ -856,12 +1023,12 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
           }
         }
         _remoteParticipants.set(result.participant);
-        await _flushPendingTracks(participant: result.participant);
+        updatedParticipants.add(result.participant);
       } else {
         final wasUpdated = await result.participant.updateFromInfo(info);
         if (wasUpdated) {
           _remoteParticipants.set(result.participant);
-          await _flushPendingTracks(participant: result.participant);
+          updatedParticipants.add(result.participant);
         }
       }
     }
@@ -869,6 +1036,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     if (hasChanged) {
       notifyListeners();
     }
+    return updatedParticipants;
   }
 
   void _onSignalSpeakersChangedEvent(List<lk_models.SpeakerInfo> speakers) {
@@ -877,7 +1045,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
     };
 
     for (final speaker in speakers) {
-      Participant? p = _remoteParticipants.bySid[speaker.sid];
+      Participant? p = _remoteParticipants.findBySid(speaker.sid);
       if (speaker.sid == localParticipant?.sid) p = localParticipant;
       if (p == null) continue;
 
@@ -897,30 +1065,30 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   }
 
   Future<void> _flushPendingTracks({RemoteParticipant? participant}) => _pendingTrackQueue.flush(
-        isConnected: connectionState == ConnectionState.connected,
-        participantSid: participant?.sid,
-        subscriber: (pending) async {
-          final target = participant ?? _remoteParticipants.bySid[pending.participantSid];
-          if (target == null) return false;
-          try {
-            await target.addSubscribedMediaTrack(
-              pending.track,
-              pending.stream,
-              pending.trackSid,
-              receiver: pending.receiver,
-              audioOutputOptions: roomOptions.defaultAudioOutputOptions,
-            );
-            return true;
-          } on TrackSubscriptionExceptionEvent catch (event) {
-            logger.severe('Track subscription failed during flush: ${event}');
-            events.emit(event);
-            return true;
-          } catch (exception) {
-            logger.warning('Unknown exception during pending track flush: ${exception}');
-            return false;
-          }
-        },
-      );
+    isConnected: connectionState == ConnectionState.connected,
+    participantSid: participant?.sid,
+    subscriber: (pending) async {
+      final target = participant ?? _remoteParticipants.findBySid(pending.participantSid);
+      if (target == null) return false;
+      try {
+        await target.addSubscribedMediaTrack(
+          pending.track,
+          pending.stream,
+          pending.trackSid,
+          receiver: pending.receiver,
+          audioOutputOptions: roomOptions.defaultAudioOutputOptions,
+        );
+        return true;
+      } on TrackSubscriptionExceptionEvent catch (event) {
+        logger.severe('Track subscription failed during flush: ${event}');
+        events.emit(event);
+        return true;
+      } catch (exception) {
+        logger.warning('Unknown exception during pending track flush: ${exception}');
+        return false;
+      }
+    },
+  );
 
   // from data channel
   // updates are sent only when there's a change to speaker ordering
@@ -929,8 +1097,8 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
     // localParticipant & remote participants
     final allParticipants = <String, Participant>{
-      if (localParticipant != null) localParticipant!.sid: localParticipant!,
-      ..._remoteParticipants.bySid,
+      ?localParticipant?.sid: ?localParticipant,
+      for (final participant in _remoteParticipants) participant.sid: participant,
     };
 
     for (final speaker in speakers) {
@@ -961,7 +1129,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       if (entry.participantSid == localParticipant?.sid) {
         participant = localParticipant;
       } else {
-        participant = _remoteParticipants.bySid[entry.participantSid];
+        participant = _remoteParticipants.findBySid(entry.participantSid);
       }
 
       if (participant != null) {
@@ -974,7 +1142,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
   void _onSignalStreamStateUpdateEvent(List<lk_rtc.StreamStateInfo> updates) async {
     for (final update in updates) {
       // try to find RemoteParticipant
-      final participant = _remoteParticipants.bySid[update.participantSid];
+      final participant = _remoteParticipants.findBySid(update.participantSid);
       if (participant == null) {
         logger.warning('Participant not found for sid ${update.participantSid}');
         continue;
@@ -984,11 +1152,13 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
       if (trackPublication == null) continue;
       // update the stream state
       await trackPublication.updateStreamState(update.state.toLKType());
-      emitWhenConnected(TrackStreamStateUpdatedEvent(
-        participant: participant,
-        publication: trackPublication,
-        streamState: update.state.toLKType(),
-      ));
+      emitWhenConnected(
+        TrackStreamStateUpdatedEvent(
+          participant: participant,
+          publication: trackPublication,
+          streamState: update.state.toLKType(),
+        ),
+      );
     }
   }
 
@@ -1036,6 +1206,7 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
     final event = DataReceivedEvent(
       participant: senderParticipant,
+      participantIdentity: dataPacketEvent.identity,
       data: dataPacketEvent.packet.payload,
       topic: dataPacketEvent.packet.topic,
     );
@@ -1089,8 +1260,13 @@ class Room extends DisposableChangeNotifier with EventsEmittable<RoomEvent> {
 
 extension RoomPrivateMethods on Room {
   // resets internal state to a re-usable state
-  Future<void> _cleanUp({bool disposeLocalParticipant = true}) async {
+  Future<void> _cleanUp({bool disposeLocalParticipant = true, bool preservePreConnectAudio = false}) async {
     logger.fine('[${objectId}] cleanUp()');
+
+    // Fail any open data streams so their handlers return rather than awaiting a reader that will
+    // never finish. Handler registrations deliberately survive, so streams arriving after a
+    // reconnect are still routed.
+    await dataStreams.reset();
 
     // clean up RemoteParticipants
     final participants = _remoteParticipants.toList();
@@ -1112,7 +1288,9 @@ extension RoomPrivateMethods on Room {
 
     _activeSpeakers.clear();
 
-    await preConnectAudioBuffer.reset();
+    if (!preservePreConnectAudio) {
+      await preConnectAudioBuffer.reset();
+    }
 
     // clean up engine
     await engine.cleanUp();
@@ -1164,24 +1342,75 @@ extension RoomPrivateMethods on Room {
 
     final completer = Completer<String>();
 
-    events.on<SignalRoomUpdateEvent>((event) {
+    // SignalRoomUpdateEvent is emitted on the signal client's emitter (and
+    // consumed by _setUpSignalListeners) — it never appears on the Room's
+    // [events], so listen where it actually fires or the future returned
+    // here never completes. Created via createListener() so it is cancelled
+    // with its owner.
+    final roomUpdateListener = engine.signalClient.createListener();
+    roomUpdateListener.on<SignalRoomUpdateEvent>((event) {
       if (event.room.sid.isNotEmpty && !completer.isCompleted) {
         completer.complete(event.room.sid);
       }
     });
 
-    events.once<RoomDisconnectedEvent>((event) {
+    // A caller waiting while the connection is still being established: the
+    // sid may arrive inside the JoinResponse, which is applied via
+    // EngineJoinResponseEvent without a SignalRoomUpdateEvent.
+    final joinListener = engine.createListener();
+    joinListener.on<EngineJoinResponseEvent>((event) {
+      if (event.response.room.sid.isNotEmpty && !completer.isCompleted) {
+        completer.complete(event.response.room.sid);
+      }
+    });
+
+    final cancelDisconnectListen = events.once<RoomDisconnectedEvent>((event) {
       if (!completer.isCompleted) {
         completer.complete('');
       }
     });
 
-    return completer.future;
+    // Disposal without a disconnect event (Room.dispose during teardown)
+    // cancels the listeners above — the constructor's dispose routine
+    // completes every tracked waiter with '' instead of leaving the returned
+    // future pending forever.
+    _pendingSidCompleters.add(completer);
+
+    // The update may have been applied between the check above and the
+    // listener registration.
+    if (_roomInfo != null && _roomInfo!.sid.isNotEmpty && !completer.isCompleted) {
+      completer.complete(_roomInfo!.sid);
+    }
+
+    return completer.future.whenComplete(() async {
+      _pendingSidCompleters.remove(completer);
+      await roomUpdateListener.dispose();
+      await joinListener.dispose();
+      await cancelDisconnectListen?.call();
+    });
   }
 }
 
 extension RoomDebugMethods on Room {
   /// To be used for internal testing purposes only.
+  ///
+  /// Client side scenarios, no server involvement:
+  /// - [signalReconnect] drops the signal socket, the engine resumes.
+  /// - [fullReconnect] drops the signal socket with a full reconnect pending.
+  ///
+  /// Server side scenarios, forwarded as a `SimulateScenario` request. What the
+  /// server does with them depends on the deployment; the open source server
+  /// and Cloud differ for [migration] and [nodeFailure].
+  /// - [disconnectSignalOnResume] arms the server to close the signal socket
+  ///   right after answering the next resume, once its response messages have
+  ///   been sent. The socket is dropped immediately after arming so the resume
+  ///   starts, matching client-sdk-js.
+  /// - [disconnectSignalOnResumeNoMessages] is the same, but the server closes
+  ///   the socket before sending anything, for the next three resumes.
+  /// - [leaveRequestFullReconnect] makes the server send a `Leave{RECONNECT}`.
+  /// - [failOnV1Path] makes the next connect over the /rtc/v1 signal path fail
+  ///   as if the server lacked it, so the client falls back to /rtc and dual
+  ///   peer connection. Client side only, it can be set before connecting.
   Future<void> sendSimulateScenario({
     int? speakerUpdate,
     bool? nodeFailure,
@@ -1191,22 +1420,43 @@ extension RoomDebugMethods on Room {
     bool? signalReconnect,
     bool? fullReconnect,
     int? subscriberBandwidth,
+    bool? disconnectSignalOnResume,
+    bool? disconnectSignalOnResumeNoMessages,
+    bool? leaveRequestFullReconnect,
+    bool? failOnV1Path,
   }) async {
+    if (failOnV1Path ?? false) {
+      engine.failNextV1Path();
+      return;
+    }
     if (signalReconnect != null && signalReconnect) {
-      await engine.signalClient.cleanUp();
+      await engine.signalClient.simulateSignalDrop();
       return;
     }
     if (fullReconnect != null && fullReconnect) {
-      engine.fullReconnectOnNext = true;
-      await engine.signalClient.cleanUp();
+      // With no socket there is nothing to drop, and a pending full reconnect
+      // would turn the next real resume into one.
+      if (!engine.signalClient.hasSocket) return;
+      engine.setFullReconnectOnNext(true);
+      await engine.signalClient.simulateSignalDrop();
       return;
     }
     engine.signalClient.sendSimulateScenario(
-        speakerUpdate: speakerUpdate,
-        nodeFailure: nodeFailure,
-        migration: migration,
-        serverLeave: serverLeave,
-        switchCandidate: switchCandidate);
+      speakerUpdate: speakerUpdate,
+      nodeFailure: nodeFailure,
+      migration: migration,
+      serverLeave: serverLeave,
+      switchCandidate: switchCandidate,
+      subscriberBandwidth: subscriberBandwidth,
+      disconnectSignalOnResume: disconnectSignalOnResume,
+      disconnectSignalOnResumeNoMessages: disconnectSignalOnResumeNoMessages,
+      leaveRequestFullReconnect: leaveRequestFullReconnect,
+    );
+    // The server only acts on the next resume, so start one now. Mirrors the
+    // post action in client-sdk-js.
+    if ((disconnectSignalOnResume ?? false) || (disconnectSignalOnResumeNoMessages ?? false)) {
+      await engine.signalClient.simulateSignalDrop();
+    }
   }
 }
 
@@ -1363,8 +1613,8 @@ extension RoomRPCMethods on Room {
 
     // Register v2 data-stream-based request/response handlers. These topics
     // are reserved by the SDK, so bypass the public registration guard.
-    _textStreamHandlers[kRpcRequestTopic] = _rpcServerManager.handleIncomingV2RequestStream;
-    _textStreamHandlers[kRpcResponseTopic] = _rpcClientManager.handleIncomingV2ResponseStream;
+    dataStreams.registerTextStreamHandler(kRpcRequestTopic, _rpcServerManager.handleIncomingV2RequestStream);
+    dataStreams.registerTextStreamHandler(kRpcResponseTopic, _rpcClientManager.handleIncomingV2ResponseStream);
   }
 
   /// Register a handler for incoming RPC requests.
@@ -1397,48 +1647,45 @@ const _reservedRpcTopicPrefix = 'lk.rpc';
 
 extension DataStreamRoomMethods on Room {
   void _setupDataStreamListeners() {
-    _engineListener
-      ..on<EngineDataStreamHeaderEvent>((event) async {
-        await handleStreamHeader(event.header, event.identity, event.encryptionType);
-      })
-      ..on<EngineDataStreamChunkEvent>((event) async {
-        handleStreamChunk(event.chunk, event.encryptionType);
-      })
-      ..on<EngineDataStreamTrailerEvent>((event) async {
-        await handleStreamTrailer(event.trailer, event.encryptionType);
-      });
+    _engineListener.on<EngineDataStreamPacketEvent>((event) async {
+      // Events are delivered asynchronously, so a packet the engine received before it closed can
+      // get here after the cleanup that failed the open streams. A stream opened for it then
+      // would have nothing left to finish or fail it.
+      if (engine.isClosed) return;
+      dataStreams.handleIncomingPacket(event.packet, event.encryptionType);
+    });
   }
 
   void registerTextStreamHandler(String topic, TextStreamHandler callback) {
     _ensureNotReservedRpcTopic(topic);
-    if (_textStreamHandlers.containsKey(topic)) {
+    if (dataStreams.textStreamHandlers.containsKey(topic)) {
       throw DataStreamError(
         message: 'A text stream handler for topic "${topic}" has already been set.',
         reason: DataStreamErrorReason.HandlerAlreadyRegistered,
       );
     }
-    _textStreamHandlers[topic] = callback;
+    dataStreams.registerTextStreamHandler(topic, callback);
   }
 
   void unregisterTextStreamHandler(String topic) {
     if (_isReservedRpcTopic(topic)) return;
-    _textStreamHandlers.remove(topic);
+    dataStreams.unregisterTextStreamHandler(topic);
   }
 
   void registerByteStreamHandler(String topic, ByteStreamHandler callback) {
     _ensureNotReservedRpcTopic(topic);
-    if (_byteStreamHandlers.containsKey(topic)) {
+    if (dataStreams.byteStreamHandlers.containsKey(topic)) {
       throw DataStreamError(
         message: 'A byte stream handler for topic "${topic}" has already been set.',
         reason: DataStreamErrorReason.HandlerAlreadyRegistered,
       );
     }
-    _byteStreamHandlers[topic] = callback;
+    dataStreams.registerByteStreamHandler(topic, callback);
   }
 
   void unregisterByteStreamHandler(String topic) {
     if (_isReservedRpcTopic(topic)) return;
-    _byteStreamHandlers.remove(topic);
+    dataStreams.unregisterByteStreamHandler(topic);
   }
 
   void _ensureNotReservedRpcTopic(String topic) {
@@ -1453,205 +1700,6 @@ extension DataStreamRoomMethods on Room {
   bool _isReservedRpcTopic(String topic) => topic.startsWith(_reservedRpcTopicPrefix);
 
   @internal
-  Future<void> handleStreamHeader(
-      lk_models.DataStream_Header streamHeader, String participantIdentity, EncryptionType encryptionType) async {
-    if (streamHeader.hasByteHeader()) {
-      final streamHandlerCallback = _byteStreamHandlers[streamHeader.topic];
-
-      if (streamHandlerCallback == null) {
-        logger.info('ignoring incoming byte stream due to no handler for topic ${streamHeader.topic}');
-        return;
-      }
-
-      final info = ByteStreamInfo(
-        id: streamHeader.streamId,
-        name: streamHeader.byteHeader.name,
-        mimeType: streamHeader.mimeType,
-        size: streamHeader.hasTotalLength() ? streamHeader.totalLength.toInt() : 0,
-        topic: streamHeader.topic,
-        timestamp: streamHeader.timestamp.toInt(),
-        attributes: streamHeader.attributes,
-        encryptionType: encryptionType,
-        sendingParticipantIdentity: participantIdentity,
-      );
-
-      final streamController = DataStreamController<lk_models.DataStream_Chunk>(
-        info: info,
-        streamController: StreamController<lk_models.DataStream_Chunk>(),
-        startTime: DateTime.timestamp().millisecondsSinceEpoch,
-      );
-
-      if (_byteStreamControllers.containsKey(streamHeader.streamId)) {
-        throw DataStreamError(
-          message: 'A data stream read is already in progress for a stream with id ${streamHeader.streamId}.',
-          reason: DataStreamErrorReason.AlreadyOpened,
-        );
-      }
-
-      _byteStreamControllers[streamHeader.streamId] = streamController;
-
-      streamHandlerCallback(
-        ByteStreamReader(info, streamController, streamHeader.totalLength.toInt()),
-        participantIdentity,
-      );
-    } else if (streamHeader.hasTextHeader()) {
-      final streamHandlerCallback = _textStreamHandlers[streamHeader.topic];
-
-      if (streamHandlerCallback == null) {
-        logger.warning('ignoring incoming text stream due to no handler for topic ${streamHeader.topic}');
-        return;
-      }
-
-      final info = TextStreamInfo(
-        id: streamHeader.streamId,
-        mimeType: streamHeader.mimeType,
-        size: streamHeader.hasTotalLength() ? streamHeader.totalLength.toInt() : 0,
-        topic: streamHeader.topic,
-        timestamp: streamHeader.timestamp.toInt(),
-        attributes: streamHeader.attributes,
-        replyToStreamId: streamHeader.textHeader.hasReplyToStreamId() ? streamHeader.textHeader.replyToStreamId : null,
-        attachedStreamIds: streamHeader.textHeader.attachedStreamIds.toList(),
-        version: streamHeader.textHeader.hasVersion() ? streamHeader.textHeader.version : null,
-        generated: streamHeader.textHeader.hasGenerated() ? streamHeader.textHeader.generated : false,
-        operationType: streamHeader.textHeader.hasOperationType()
-            ? TextStreamOperationType.fromPBType(streamHeader.textHeader.operationType)
-            : null,
-        encryptionType: encryptionType,
-        sendingParticipantIdentity: participantIdentity,
-      );
-
-      final streamController = DataStreamController<lk_models.DataStream_Chunk>(
-        info: info,
-        streamController: StreamController<lk_models.DataStream_Chunk>(),
-        startTime: DateTime.timestamp().millisecondsSinceEpoch,
-      );
-
-      if (_textStreamControllers.containsKey(streamHeader.streamId)) {
-        throw DataStreamError(
-          message: 'A data stream read is already in progress for a stream with id ${streamHeader.streamId}.',
-          reason: DataStreamErrorReason.AlreadyOpened,
-        );
-      }
-
-      _textStreamControllers[streamHeader.streamId] = streamController;
-
-      streamHandlerCallback(
-        TextStreamReader(info, streamController, streamHeader.totalLength.toInt()),
-        participantIdentity,
-      );
-    }
-  }
-
-  @internal
-  void handleStreamChunk(lk_models.DataStream_Chunk chunk, EncryptionType encryptionType) {
-    final fileBuffer = _byteStreamControllers[chunk.streamId];
-
-    if (fileBuffer != null) {
-      if (fileBuffer.info.encryptionType != encryptionType) {
-        fileBuffer.error(
-          DataStreamError(
-            message:
-                'Encryption type mismatch for stream ${chunk.streamId}. Expected ${encryptionType}, got ${fileBuffer.info.encryptionType}',
-            reason: DataStreamErrorReason.EncryptionTypeMismatch,
-          ),
-        );
-
-        _byteStreamControllers.remove(chunk.streamId);
-      } else if (chunk.content.isNotEmpty) {
-        fileBuffer.write(chunk);
-      }
-    }
-    final textBuffer = _textStreamControllers[chunk.streamId];
-    if (textBuffer != null) {
-      if (textBuffer.info.encryptionType != encryptionType) {
-        textBuffer.error(
-          DataStreamError(
-            message:
-                'Encryption type mismatch for stream ${chunk.streamId}. Expected ${encryptionType}, got ${textBuffer.info.encryptionType}',
-            reason: DataStreamErrorReason.EncryptionTypeMismatch,
-          ),
-        );
-
-        logger.warning('encryption type mismatch for text stream ${chunk.streamId}');
-        _textStreamControllers.remove(chunk.streamId);
-      } else if (chunk.content.isNotEmpty) {
-        textBuffer.write(chunk);
-      }
-    }
-  }
-
-  @internal
-  Future<void> handleStreamTrailer(lk_models.DataStream_Trailer trailer, EncryptionType encryptionType) async {
-    final textBuffer = _textStreamControllers[trailer.streamId];
-    if (textBuffer != null) {
-      if (textBuffer.info.encryptionType != encryptionType) {
-        textBuffer.error(
-          DataStreamError(
-            message:
-                'Encryption type mismatch for stream ${trailer.streamId}. Expected ${encryptionType}, got ${textBuffer.info.encryptionType}',
-            reason: DataStreamErrorReason.EncryptionTypeMismatch,
-          ),
-        );
-
-        _textStreamControllers.remove(trailer.streamId);
-        return;
-      } else {
-        textBuffer.info.attributes = {
-          ...textBuffer.info.attributes,
-          ...trailer.attributes,
-        };
-        await textBuffer.close();
-        _textStreamControllers.remove(trailer.streamId);
-      }
-    }
-
-    final fileBuffer = _byteStreamControllers[trailer.streamId];
-    if (fileBuffer != null) {
-      if (fileBuffer.info.encryptionType != encryptionType) {
-        fileBuffer.error(
-          DataStreamError(
-            message:
-                'Encryption type mismatch for stream ${trailer.streamId}. Expected ${encryptionType}, got ${fileBuffer.info.encryptionType}',
-            reason: DataStreamErrorReason.EncryptionTypeMismatch,
-          ),
-        );
-
-        _byteStreamControllers.remove(trailer.streamId);
-        return;
-      } else {
-        fileBuffer.info.attributes = {...fileBuffer.info.attributes, ...trailer.attributes};
-        await fileBuffer.close();
-        _byteStreamControllers.remove(trailer.streamId);
-      }
-    }
-  }
-
-  @internal
-  Future<void> validateParticipantHasNoActiveDataStreams(String participantIdentity) async {
-    // Terminate any in flight data stream receives from the given participant
-    final textStreamsBeingSentByDisconnectingParticipant = _textStreamControllers.values
-        .where((controller) => controller.info.sendingParticipantIdentity == participantIdentity)
-        .toList();
-
-    final byteStreamsBeingSentByDisconnectingParticipant = _byteStreamControllers.values
-        .where((controller) => controller.info.sendingParticipantIdentity == participantIdentity)
-        .toList();
-    if (textStreamsBeingSentByDisconnectingParticipant.isNotEmpty ||
-        byteStreamsBeingSentByDisconnectingParticipant.isNotEmpty) {
-      final abnormalEndError = DataStreamError(
-        message: 'Participant ${participantIdentity} unexpectedly disconnected in the middle of sending data',
-        reason: DataStreamErrorReason.AbnormalEnd,
-      );
-      for (var controller in byteStreamsBeingSentByDisconnectingParticipant) {
-        controller.error(abnormalEndError);
-        await controller.close();
-        _byteStreamControllers.remove(controller.info.id);
-      }
-      for (var controller in textStreamsBeingSentByDisconnectingParticipant) {
-        controller.error(abnormalEndError);
-        await controller.close();
-        _textStreamControllers.remove(controller.info.id);
-      }
-    }
-  }
+  Future<void> validateParticipantHasNoActiveDataStreams(String participantIdentity) =>
+      dataStreams.closeStreamsFrom(participantIdentity);
 }

@@ -131,11 +131,11 @@ void main() {
       expect(pc.sent, isEmpty);
     });
 
-    test('rejects sending after disconnect while its publisher remains alive', () async {
+    test('rejects sending after disconnect', () async {
       final pc = _GatedStatePeerConnection()..stateReply.complete(_connected);
       final engine = await _engineWith(pc);
       await engine.disconnect();
-      expect(engine.publisher!.isDisposed, isFalse);
+      expect(engine.publisher, isNull);
 
       await expectLater(_send(engine), throwsA(_reset));
 
@@ -149,7 +149,7 @@ void main() {
       final result = expectLater(_send(engine), throwsA(_reset));
       await pc.stateRequested.future;
       await engine.disconnect();
-      expect(engine.publisher!.isDisposed, isFalse);
+      expect(engine.publisher, isNull);
 
       pc.stateReply.complete(_connected);
       await result;

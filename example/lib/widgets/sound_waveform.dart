@@ -38,7 +38,7 @@
  * SOFTWARE.
  */
 
-import 'package:flutter/material.dart';
+import 'package:flutter/material.dart'; // ignore: deprecated_member_use
 import 'package:livekit_client/livekit_client.dart';
 import 'dart:async';
 
@@ -80,11 +80,7 @@ class _SoundWaveformWidgetState extends State<SoundWaveformWidget> with TickerPr
       }
     });
 
-    try {
-      await _visualizer!.start();
-    } on AudioVisualizerException catch (error) {
-      print('Visualizer did not start: $error');
-    }
+    await _visualizer!.start();
   }
 
   void _stopVisualizer(AudioTrack track) async {

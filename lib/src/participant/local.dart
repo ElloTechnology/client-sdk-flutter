@@ -16,18 +16,11 @@
 
 import 'dart:async';
 import 'dart:io';
-import 'dart:math';
-import 'dart:typed_data' show Uint8List;
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 
-import 'package:async/async.dart';
-import 'package:fixnum/fixnum.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:meta/meta.dart';
-import 'package:mime_type/mime_type.dart';
-import 'package:path/path.dart';
-import 'package:uuid/uuid.dart';
 
 import '../core/engine.dart';
 import '../core/room.dart';
@@ -55,8 +48,10 @@ import '../types/data_stream.dart';
 import '../types/other.dart';
 import '../types/participant_permissions.dart';
 import '../types/video_dimensions.dart';
-import '../utils.dart' show buildStreamId, mimeTypeToVideoCodecString, Utils, isSVCCodec, isVideoCodec;
 import 'participant.dart';
+
+import '../utils.dart'
+    show buildStreamId, computeStartTargetBitrate, mimeTypeToVideoCodecString, Utils, isSVCCodec, isVideoCodec;
 
 /// Represents the current participant in the room. Instance of [LocalParticipant] is automatically
 /// created after successfully connecting to a [Room] and will be accessible from [Room.localParticipant].
@@ -73,11 +68,11 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     required String identity,
     required String name,
   }) : super(
-          room: room,
-          sid: sid,
-          identity: identity,
-          name: name,
-        );
+         room: room,
+         sid: sid,
+         identity: identity,
+         name: name,
+       );
 
   @internal
   static Future<LocalParticipant> createFromInfo({
@@ -186,7 +181,7 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
         muted: track.muted,
         stream: buildStreamId(publishOptions, track.source),
         disableDtx: !publishOptions.dtx,
-        disableRed: room.e2eeManager != null ? true : publishOptions.red ?? true,
+        disableRed: room.e2eeManager != null || !(publishOptions.red ?? true),
         encryption: room.roomOptions.lkEncryptionType,
       );
 
@@ -244,10 +239,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
         await removePublishedTrack(pub.sid);
       });
 
-      [events, room.events].emit(LocalTrackPublishedEvent(
-        participant: this,
-        publication: pub,
-      ));
+      [events, room.events].emit(
+        LocalTrackPublishedEvent(
+          participant: this,
+          publication: pub,
+        ),
+      );
 
       return pub;
     } catch (error) {
@@ -360,10 +357,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     ];
 
     if (publishOptions.backupVideoCodec.enabled && publishOptions.backupVideoCodec.codec != publishOptions.videoCodec) {
-      simulcastCodecs.add(lk_rtc.SimulcastCodec(
-        codec: publishOptions.backupVideoCodec.codec.toLowerCase(),
-        cid: '',
-      ));
+      simulcastCodecs.add(
+        lk_rtc.SimulcastCodec(
+          codec: publishOptions.backupVideoCodec.codec.toLowerCase(),
+          cid: '',
+        ),
+      );
     }
 
     final layers = Utils.computeVideoLayers(
@@ -390,20 +389,26 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
         );
       }
 
-      if ([TrackSource.camera, TrackSource.screenShareVideo].contains(track.source)) {
-        final degradationPreference = options.degradationPreference ?? DegradationPreference.maintainResolution;
-        await track.setDegradationPreference(degradationPreference);
-      }
+      await track.setDegradationPreference(
+        options.degradationPreference ?? getDefaultDegradationPreference(track.source),
+      );
 
       if (kIsWeb && lkBrowser() == BrowserType.firefox && track.kind == TrackType.AUDIO) {
         //TOOD:
       } else if (isVideoCodec(options.videoCodec) && encodings?.first.maxBitrate != null) {
         // Apply start bitrate for all video codecs to prevent initial blurriness
-        room.engine.publisher?.setTrackBitrateInfo(TrackBitrateInfo(
-            cid: track.getCid(),
-            transceiver: track.transceiver,
-            codec: options.videoCodec,
-            maxbr: encodings![0].maxBitrate! ~/ 1000));
+        final targetBitrate = computeStartTargetBitrate(options.videoCodec, options, encodings);
+        if (targetBitrate > 0) {
+          room.engine.publisher?.setTrackBitrateInfo(
+            TrackBitrateInfo(
+              cid: track.getCid(),
+              transceiver: track.transceiver,
+              codec: options.videoCodec,
+              maxbr: targetBitrate ~/ 1000,
+              isScreenShare: track.source == TrackSource.screenShareVideo,
+            ),
+          );
+        }
       }
 
       await room.engine.negotiate();
@@ -413,7 +418,8 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
 
     final req = lk_rtc.AddTrackRequest(
       cid: track.getCid(),
-      name: publishOptions.name ??
+      name:
+          publishOptions.name ??
           (track.source == TrackSource.screenShareVideo
               ? VideoPublishOptions.defaultScreenShareName
               : VideoPublishOptions.defaultCameraName),
@@ -489,20 +495,26 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
         );
       }
 
-      if ([TrackSource.camera, TrackSource.screenShareVideo].contains(track.source)) {
-        final degradationPreference = publishOptions.degradationPreference ?? DegradationPreference.maintainResolution;
-        await track.setDegradationPreference(degradationPreference);
-      }
+      await track.setDegradationPreference(
+        publishOptions.degradationPreference ?? getDefaultDegradationPreference(track.source),
+      );
 
       if (kIsWeb && lkBrowser() == BrowserType.firefox && track.kind == TrackType.AUDIO) {
         //TOOD:
       } else if (isVideoCodec(publishOptions.videoCodec) && encodings?.first.maxBitrate != null) {
         // Apply start bitrate for all video codecs to prevent initial blurriness
-        room.engine.publisher?.setTrackBitrateInfo(TrackBitrateInfo(
-            cid: track.getCid(),
-            transceiver: track.transceiver,
-            codec: publishOptions.videoCodec,
-            maxbr: encodings![0].maxBitrate! ~/ 1000));
+        final targetBitrate = computeStartTargetBitrate(publishOptions.videoCodec, publishOptions, encodings);
+        if (targetBitrate > 0) {
+          room.engine.publisher?.setTrackBitrateInfo(
+            TrackBitrateInfo(
+              cid: track.getCid(),
+              transceiver: track.transceiver,
+              codec: publishOptions.videoCodec,
+              maxbr: targetBitrate ~/ 1000,
+              isScreenShare: track.source == TrackSource.screenShareVideo,
+            ),
+          );
+        }
       }
 
       await room.engine.negotiate();
@@ -532,10 +544,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       await removePublishedTrack(pub.sid);
     });
 
-    [events, room.events].emit(LocalTrackPublishedEvent(
-      participant: this,
-      publication: pub,
-    ));
+    [events, room.events].emit(
+      LocalTrackPublishedEvent(
+        participant: this,
+        publication: pub,
+      ),
+    );
 
     return pub;
   }
@@ -554,23 +568,41 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       }
 
       final sender = track.transceiver?.sender;
+      var didRemoveSender = false;
       if (sender != null) {
         try {
           await room.engine.publisher?.pc.removeTrack(sender);
-          if (track is LocalVideoTrack) {
-            track.simulcastCodecs.forEach((key, simulcastTrack) async {
-              await room.engine.publisher?.pc.removeTrack(simulcastTrack.sender!);
-            });
-          }
         } catch (e) {
           logger.warning('[$objectId] rtc.removeTrack() did throw $e');
         }
+        didRemoveSender = true;
+      }
 
-        // doesn't make sense to negotiate if already disposed
-        if (!isDisposed) {
-          // manual negotiation since track changed
-          await room.engine.negotiate();
+      // not gated on the primary sender, stale backup codec state must not
+      // survive unpublish even when the track never got a live sender
+      if (track is LocalVideoTrack) {
+        // remove each backup sender on its own, one failure should not
+        // prevent removal of the others
+        for (final simulcastTrack in track.simulcastCodecs.values.toList()) {
+          final simulcastSender = simulcastTrack.sender;
+          if (simulcastSender == null) {
+            continue;
+          }
+          try {
+            await room.engine.publisher?.pc.removeTrack(simulcastSender);
+          } catch (e) {
+            logger.warning('[$objectId] rtc.removeTrack() did throw $e');
+          }
+          simulcastTrack.sender = null;
+          didRemoveSender = true;
         }
+        track.clearSimulcastState();
+      }
+
+      // doesn't make sense to negotiate if already disposed
+      if (didRemoveSender && !isDisposed) {
+        // manual negotiation since track changed
+        await room.engine.negotiate();
       }
 
       // did unpublish
@@ -583,10 +615,12 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     }
 
     if (notify) {
-      [events, room.events].emit(LocalTrackUnpublishedEvent(
-        participant: this,
-        publication: pub,
-      ));
+      [events, room.events].emit(
+        LocalTrackUnpublishedEvent(
+          participant: this,
+          publication: pub,
+        ),
+      );
     }
 
     await pub.dispose();
@@ -604,16 +638,34 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     final publications = trackPublications.values.toList();
     trackPublications.clear();
     for (final publication in publications) {
-      final track = publication.track;
-      if (publication.muted || track?.muted == true) {
-        // stopOnMute disposes native capture while retaining the publication.
-        // Keep muted sources cold through reconnect; setSourceEnabled recreates
-        // and publishes capture when the source is enabled again.
-        await publication.dispose();
-      } else if (track is LocalAudioTrack) {
-        await publishAudioTrack(track);
-      } else if (track is LocalVideoTrack) {
-        await publishVideoTrack(track);
+      // one track failing to republish must not leave the others unpublished
+      try {
+        final track = publication.track;
+        if (publication.muted || track?.muted == true) {
+          // stopOnMute disposes native capture while retaining the publication.
+          // Keep muted sources cold through reconnect; setSourceEnabled recreates
+          // and publishes capture when the source is enabled again.
+          await publication.dispose();
+        } else if (track is LocalAudioTrack) {
+          await publishAudioTrack(track);
+        } else if (track is LocalVideoTrack) {
+          // a full reconnect replaced the peer connection, so any simulcast
+          // codec senders the track still holds belong to the old one
+          track.clearSimulcastState();
+          await publishVideoTrack(track);
+        }
+      } catch (error, stackTrace) {
+        logger.warning('Failed to re-publish ${publication.source} track ${publication.sid}: $error', error, stackTrace);
+        // The room closed while the track was republished: the disconnect ends the session, so neither this track
+        // nor the ones after it are reported or republished. Only a closed engine means that: the connection state
+        // also reads disconnected while a dropped signal socket reconnects, and the remaining tracks must still be
+        // republished then.
+        if (room.engine.isClosed) return;
+        // The publish failed after registering the replacement (a processor's onPublish threw, for example), so the
+        // track is still published.
+        if (trackPublications.values.any((pub) => pub.track == publication.track)) continue;
+        // the publication is gone, so tell apps that track their tracks through events
+        [events, room.events].emit(LocalTrackUnpublishedEvent(participant: this, publication: publication));
       }
     }
   }
@@ -757,20 +809,30 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
   }
 
   /// Shortcut for publishing a [TrackSource.screenShareVideo]
-  Future<LocalTrackPublication?> setScreenShareEnabled(bool enabled,
-      {bool? captureScreenAudio, ScreenShareCaptureOptions? screenShareCaptureOptions}) async {
+  Future<LocalTrackPublication?> setScreenShareEnabled(
+    bool enabled, {
+    bool? captureScreenAudio,
+    ScreenShareCaptureOptions? screenShareCaptureOptions,
+  }) async {
     screenShareCaptureOptions ??= room.roomOptions.defaultScreenShareCaptureOptions;
-    return setSourceEnabled(TrackSource.screenShareVideo, enabled,
-        captureScreenAudio: captureScreenAudio, screenShareCaptureOptions: screenShareCaptureOptions);
+    return setSourceEnabled(
+      TrackSource.screenShareVideo,
+      enabled,
+      captureScreenAudio: captureScreenAudio,
+      screenShareCaptureOptions: screenShareCaptureOptions,
+    );
   }
 
   /// A convenience method to publish a track for a specific [TrackSource].
   /// This is the recommended method to publish tracks.
-  Future<LocalTrackPublication?> setSourceEnabled(TrackSource source, bool enabled,
-      {bool? captureScreenAudio,
-      AudioCaptureOptions? audioCaptureOptions,
-      CameraCaptureOptions? cameraCaptureOptions,
-      ScreenShareCaptureOptions? screenShareCaptureOptions}) {
+  Future<LocalTrackPublication?> setSourceEnabled(
+    TrackSource source,
+    bool enabled, {
+    bool? captureScreenAudio,
+    AudioCaptureOptions? audioCaptureOptions,
+    CameraCaptureOptions? cameraCaptureOptions,
+    ScreenShareCaptureOptions? screenShareCaptureOptions,
+  }) {
     return _publishRunner.run(() async {
       if (TrackSource.screenShareVideo == source && lkPlatformIsWebMobile()) {
         throw TrackCreateException('Screen sharing is not supported on mobile devices');
@@ -894,11 +956,13 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
     final oldValue = super.setPermissions(newValue);
     if (oldValue != null) {
       // notify
-      [events, room.events].emit(ParticipantPermissionsUpdatedEvent(
-        participant: this,
-        permissions: newValue,
-        oldPermissions: oldValue,
-      ));
+      [events, room.events].emit(
+        ParticipantPermissionsUpdatedEvent(
+          participant: this,
+          permissions: newValue,
+          oldPermissions: oldValue,
+        ),
+      );
     }
     return oldValue;
   }
@@ -950,11 +1014,16 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
       backupCodec,
     );
 
+    // the backup codec publishes over its own sender, so it needs the same
+    // degradation preference the primary sender resolved to.
+    await track.applyDegradationPreference(simulcastTrack.sender);
+
     final cid = simulcastTrack.sender!.senderId;
 
     final req = lk_rtc.AddTrackRequest(
       cid: cid,
-      name: options.name ??
+      name:
+          options.name ??
           (track.source == TrackSource.screenShareVideo
               ? VideoPublishOptions.defaultScreenShareName
               : VideoPublishOptions.defaultCameraName),
@@ -986,215 +1055,20 @@ class LocalParticipant extends Participant<LocalTrackPublication> {
 }
 
 extension DataStreamParticipantMethods on LocalParticipant {
-  Future<TextStreamInfo> sendText(String text, {SendTextOptions? options}) async {
-    final streamId = Uuid().v4();
-    final textInBytes = text.codeUnits;
-    final totalTextLength = textInBytes.length;
+  /// Sends a complete text payload as a data stream.
+  Future<TextStreamInfo> sendText(String text, {SendTextOptions? options}) => room.dataStreams.sendText(text, options);
 
-    final fileIds = options?.attachments.map((f) => Uuid().v4()).toList();
-    var len = 0;
-    if (fileIds != null && fileIds.isNotEmpty) {
-      len = fileIds.length + 1;
-    } else {
-      len = 1;
-    }
-    final progresses = List<num>.filled(len, 0);
+  /// Sends a complete in-memory byte payload as a data stream.
+  Future<ByteStreamInfo> sendBytes(List<int> bytes, {SendBytesOptions? options}) =>
+      room.dataStreams.sendBytes(bytes, options);
 
-    handleProgress(num progress, int idx) {
-      progresses[idx] = progress;
-      final totalProgress = progresses.reduce((acc, val) => acc + val);
-      options?.onProgress?.call(totalProgress.toDouble() / len);
-    }
+  /// Sends a file as a byte data stream, returning `{'id': streamId}`.
+  Future<Map<String, String>> sendFile(File file, {required SendFileOptions options}) =>
+      room.dataStreams.sendFile(file, options);
 
-    final writer = await streamText(StreamTextOptions(
-      streamId: streamId,
-      totalSize: totalTextLength,
-      destinationIdentities: options?.destinationIdentities ?? [],
-      topic: options?.topic,
-      attachedStreamIds: fileIds ?? [],
-      attributes: options?.attributes ?? {},
-    ));
+  /// Opens an incremental text stream. Incremental writers are never compressed or inlined.
+  Future<TextStreamWriter> streamText(StreamTextOptions? options) => room.dataStreams.streamText(options);
 
-    await writer.write(text);
-    // set text part of progress to 1
-    handleProgress(1, 0);
-
-    await writer.close();
-
-    if (options?.attachments != null) {
-      var idx = 0;
-      await Future.wait<void>(
-        options?.attachments.map(
-              (file) {
-                final curIdx = idx++;
-                return _sendFile(
-                  fileIds![curIdx],
-                  file,
-                  SendFileOptions(
-                      topic: options.topic,
-                      mimeType: mime(basename(file.path)),
-                      onProgress: (progress) {
-                        handleProgress(progress, curIdx + 1);
-                      }),
-                );
-              },
-            ).toList() ??
-            [],
-      );
-    }
-    return writer.info;
-  }
-
-  Future<TextStreamWriter> streamText(StreamTextOptions? options) async {
-    final streamId = options?.streamId ?? Uuid().v4();
-    final timestamp = DateTime.timestamp().millisecondsSinceEpoch;
-
-    final info = TextStreamInfo(
-      id: streamId,
-      mimeType: 'text/plain',
-      timestamp: timestamp,
-      topic: options?.topic ?? '',
-      size: options?.totalSize ?? 0,
-      replyToStreamId: options?.replyToStreamId,
-      attachedStreamIds: options?.attachedStreamIds ?? [],
-      version: options?.version,
-      generated: options?.generated ?? false,
-      operationType: options?.type,
-      sendingParticipantIdentity: identity,
-    );
-
-    final header = lk_models.DataStream_Header(
-      streamId: streamId,
-      mimeType: info.mimeType,
-      topic: info.topic,
-      timestamp: Int64(timestamp),
-      totalLength: options?.totalSize != null ? Int64(options!.totalSize!) : null,
-      attributes: options?.attributes.entries,
-      textHeader: lk_models.DataStream_TextHeader(
-        version: options?.version,
-        attachedStreamIds: options?.attachedStreamIds,
-        replyToStreamId: options?.replyToStreamId,
-        generated: options?.generated ?? false,
-        operationType: options?.type?.toPBType(),
-      ),
-    );
-
-    final destinationIdentities = options?.destinationIdentities;
-    final packet = lk_models.DataPacket(
-      kind: lk_models.DataPacket_Kind.RELIABLE,
-      destinationIdentities: destinationIdentities,
-      streamHeader: header,
-    );
-    await room.engine.sendDataPacket(packet, reliability: Reliability.reliable);
-
-    final writableStream =
-        WritableStream<String>(destinationIdentities: destinationIdentities!, engine: room.engine, streamId: streamId);
-
-    onEngineClose() async {
-      await writableStream.close();
-    }
-
-    final cancelFun = room.engine.events.once<EngineClosingEvent>((_) => onEngineClose);
-
-    final writer = TextStreamWriter(writableStream: writableStream, info: info, onClose: cancelFun);
-
-    return writer;
-  }
-
-  Future<Map<String, String>> sendFile(
-    File file, {
-    required SendFileOptions options,
-  }) async {
-    final streamId = Uuid().v4();
-    await _sendFile(streamId, file, options);
-    return {'id': streamId};
-  }
-
-  Future<void> _sendFile(
-    String streamId,
-    File file,
-    SendFileOptions options,
-  ) async {
-    final totalLength = await file.length();
-
-    final streamBytesOptions = StreamBytesOptions(
-      streamId: streamId,
-      totalSize: totalLength,
-      topic: options.topic,
-      mimeType: options.mimeType ?? mime(basename(file.path)),
-      name: basename(file.path),
-      destinationIdentities: options.destinationIdentities,
-      encryptionType: options.encryptionType,
-    );
-
-    final writer = await streamBytes(streamBytesOptions);
-
-    final reader = ChunkedStreamReader(file.openRead());
-
-    final totalChunks = (totalLength / kStreamChunkSize).ceil();
-    for (var i = 0; i < totalChunks; i++) {
-      final chunkData = await reader.readBytes(min((i + 1) * kStreamChunkSize, kStreamChunkSize));
-      await writer.write(chunkData);
-      options.onProgress?.call((i + 1) / totalChunks);
-    }
-    await writer.close();
-  }
-
-  Future<ByteStreamWriter> streamBytes(StreamBytesOptions? options) async {
-    final streamId = options?.streamId ?? Uuid().v4();
-    final timestamp = DateTime.timestamp().millisecondsSinceEpoch;
-
-    final info = ByteStreamInfo(
-      name: options?.name ?? 'unknown',
-      id: streamId,
-      mimeType: options?.mimeType ?? 'application/octet-stream',
-      timestamp: timestamp,
-      topic: options?.topic ?? '',
-      size: options?.totalSize ?? 0,
-      attributes: options?.attributes ?? {},
-      sendingParticipantIdentity: identity,
-    );
-
-    final header = lk_models.DataStream_Header(
-      totalLength: options?.totalSize != null ? Int64(options!.totalSize!) : null,
-      mimeType: info.mimeType,
-      streamId: streamId,
-      topic: options?.topic,
-      encryptionType: options?.encryptionType,
-      timestamp: Int64(timestamp),
-      byteHeader: lk_models.DataStream_ByteHeader(
-        name: info.name,
-      ),
-      attributes: options?.attributes.entries,
-    );
-
-    final destinationIdentities = options?.destinationIdentities;
-    final packet = lk_models.DataPacket(
-      kind: lk_models.DataPacket_Kind.RELIABLE,
-      destinationIdentities: destinationIdentities,
-      streamHeader: header,
-    );
-
-    await room.engine.sendDataPacket(packet, reliability: Reliability.reliable);
-
-    final writableStream = WritableStream<Uint8List>(
-      destinationIdentities: destinationIdentities,
-      streamId: streamId,
-      engine: room.engine,
-    );
-
-    onEngineClose() async {
-      await writableStream.close();
-    }
-
-    final cancelFun = room.engine.events.once<EngineClosingEvent>((_) => onEngineClose);
-
-    final byteWriter = ByteStreamWriter(
-      writableStream: writableStream,
-      info: info,
-      onClose: cancelFun,
-    );
-
-    return byteWriter;
-  }
+  /// Opens an incremental byte stream. Incremental writers are never compressed or inlined.
+  Future<ByteStreamWriter> streamBytes(StreamBytesOptions? options) => room.dataStreams.streamBytes(options);
 }

@@ -157,7 +157,8 @@ AudioAnalyser? createAudioAnalyser(
 
   final streamTrack = opts.cloneTrack == true ? track.mediaStreamTrack.clone() : track.mediaStreamTrack;
   final mediaStreamSource = audioContext.createMediaStreamSource(
-      MediaStreamWeb(web.MediaStream([(streamTrack as MediaStreamTrackWeb).jsTrack].toJS), '').jsStream);
+    MediaStreamWeb(web.MediaStream([(streamTrack as MediaStreamTrackWeb).jsTrack].toJS), '').jsStream,
+  );
   final analyser = audioContext.createAnalyser();
   analyser.minDecibels = opts.minDecibels ?? -100;
   analyser.maxDecibels = opts.maxDecibels ?? -80;

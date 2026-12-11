@@ -26,6 +26,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:meta/meta.dart';
 
 import './proto/livekit_models.pb.dart' as lk_models;
+import './proto/livekit_rtc.pb.dart' as lk_rtc;
 import './support/native.dart';
 import 'extensions.dart';
 import 'livekit.dart';
@@ -33,6 +34,7 @@ import 'logger.dart';
 import 'options.dart';
 import 'support/platform.dart';
 import 'track/local/video.dart';
+import 'types/client_capability.dart';
 import 'types/other.dart';
 import 'types/priority.dart';
 import 'types/video_dimensions.dart';
@@ -42,16 +44,37 @@ import 'types/video_parameters.dart';
 extension UriExt on Uri {
   @internal
   bool get isSecureScheme => ['https', 'wss'].contains(scheme);
+
+  /// This URL with the `access_token` query parameter masked, for logging.
+  ///
+  /// On web the token travels in the query string because browsers cannot set headers on a
+  /// WebSocket, so a URL logged verbatim carries a usable credential: anyone who can read the
+  /// app's logs could join the room as that participant until the token expires. Only the token
+  /// is masked, so the remaining parameters stay useful for debugging.
+  @internal
+  Uri get redactingAccessToken {
+    if (!queryParameters.containsKey(_accessTokenParam)) return this;
+    return replace(
+      queryParameters: {
+        ...queryParameters,
+        _accessTokenParam: '<redacted>',
+      },
+    );
+  }
 }
 
-typedef RetryFuture<T> = Future<T> Function(
-  int triesLeft,
-  List<Object> errors,
-);
-typedef RetryCondition = bool Function(
-  int triesLeft,
-  List<Object> errors,
-);
+const _accessTokenParam = 'access_token';
+
+typedef RetryFuture<T> =
+    Future<T> Function(
+      int triesLeft,
+      List<Object> errors,
+    );
+typedef RetryCondition =
+    bool Function(
+      int triesLeft,
+      List<Object> errors,
+    );
 
 // Collection of state-less static methods
 class Utils {
@@ -64,6 +87,7 @@ class Utils {
   /// thrown objects by the [future].
   static Future<T> retry<T>(
     RetryFuture<T> future, {
+
     /// number of total tries (first try + retries)
     int tries = 1,
     Duration delay = const Duration(seconds: 1),
@@ -157,7 +181,7 @@ class Utils {
   }
 
   @internal
-  static Future<Uri> buildUri(
+  static Future<Uri> buildV0Uri(
     String uriString, {
     required String token,
     required ConnectOptions connectOptions,
@@ -188,7 +212,7 @@ class Utils {
       scheme: validate ? httpScheme : wsScheme,
       pathSegments: pathSegments,
       queryParameters: <String, String>{
-        if (kIsWeb) 'access_token': token,
+        if (kIsWeb) _accessTokenParam: token,
         'auto_subscribe': connectOptions.autoSubscribe ? '1' : '0',
         'adaptive_stream': roomOptions.adaptiveStream ? '1' : '0',
         if (reconnect) 'reconnect': '1',
@@ -196,6 +220,10 @@ class Utils {
         if (reconnect && sid != null) 'sid': sid,
         'protocol': connectOptions.protocolVersion.toStringValue(),
         'client_protocol': connectOptions.clientProtocolVersion.toStringValue(),
+        // Optional feature flags, negotiated per-peer independently of `client_protocol`. Omitted
+        // entirely when empty (web), which peers read as "no optional features".
+        if (ClientCapability.advertised.isNotEmpty)
+          'capabilities': ClientCapability.advertised.map((c) => c.toWireName()).join(','),
         'sdk': 'flutter',
         'version': LiveKitClient.version,
         'network': networkType,
@@ -208,6 +236,84 @@ class Utils {
           if (clientInfo.hasBrowserVersion()) 'browser_version': clientInfo.browserVersion,
         },
       },
+    );
+  }
+
+  @internal
+  static Future<Uri> buildV1Uri(
+    String uriString, {
+    required String token,
+    required ConnectOptions connectOptions,
+    required RoomOptions roomOptions,
+    bool reconnect = false,
+    String? sid,
+    lk_models.ReconnectReason? reconnectReason,
+  }) async {
+    final Uri uri = Uri.parse(uriString);
+
+    final useSecure = uri.isSecureScheme;
+    final wsScheme = useSecure ? 'wss' : 'ws';
+
+    final pathSegments = List<String>.from(uri.pathSegments);
+    pathSegments.removeWhere((e) => e.isEmpty);
+    pathSegments.addAll(['rtc', 'v1']);
+
+    final networkType = await getNetworkType();
+
+    // Populate ClientInfo with the same fields that v0 sends as query params.
+    // Other participants read client_protocol from it to pick RPC v1 or v2.
+    final clientInfo = (await _clientInfo() ?? lk_models.ClientInfo())
+      ..sdk = lk_models.ClientInfo_SDK.FLUTTER
+      ..version = LiveKitClient.version
+      ..protocol = int.tryParse(connectOptions.protocolVersion.toStringValue()) ?? 0
+      ..clientProtocol = connectOptions.clientProtocolVersion.wireValue
+      ..network = networkType
+      // what v0 sends as the `capabilities` param
+      ..capabilities.addAll(
+        ClientCapability.advertised.map((c) => lk_models.ClientInfo_Capability.valueOf(c.wireValue)!),
+      );
+
+    final joinRequest = lk_rtc.JoinRequest(
+      clientInfo: clientInfo,
+      connectionSettings: lk_rtc.ConnectionSettings(
+        autoSubscribe: connectOptions.autoSubscribe,
+        adaptiveStream: roomOptions.adaptiveStream,
+      ),
+      reconnect: reconnect ? true : null,
+      participantSid: reconnect ? sid : null,
+      reconnectReason: reconnect ? reconnectReason : null,
+    );
+
+    final wrappedJoinRequest = lk_rtc.WrappedJoinRequest(
+      joinRequest: joinRequest.writeToBuffer(),
+    );
+
+    // the server decodes padded base64url (Go's base64.URLEncoding); standard base64's
+    // `+` and `/` survive query encoding unchanged and fail that decode with HTTP 400
+    final joinRequestBase64 = base64Url.encode(wrappedJoinRequest.writeToBuffer());
+
+    return uri.replace(
+      scheme: wsScheme,
+      pathSegments: pathSegments,
+      queryParameters: <String, String>{
+        // native clients authenticate with the Authorization header, as on /rtc,
+        // so the token stays out of the URL; browsers cannot set that header
+        if (kIsWeb) _accessTokenParam: token,
+        'join_request': joinRequestBase64,
+      },
+    );
+  }
+
+  /// The HTTP validation counterpart of a v1 signal URL built by [buildV1Uri]:
+  /// `wss://host/rtc/v1?…` → `https://host/rtc/v1/validate?…`. It keeps every
+  /// query parameter, `join_request` included, because the server rejects a v1
+  /// validate request without one (400) before it gets to the real reason.
+  @internal
+  static Uri buildV1ValidateUri(Uri rtcUri, {bool forceSecure = false}) {
+    final useSecure = rtcUri.isSecureScheme || forceSecure;
+    return rtcUri.replace(
+      scheme: useSecure ? 'https' : 'http',
+      pathSegments: [...rtcUri.pathSegments.where((e) => e.isNotEmpty), 'validate'],
     );
   }
 
@@ -235,8 +341,10 @@ class Utils {
 
     return [
       VideoParameters(
-        dimensions:
-            VideoDimensions((original.dimensions.width / scale).floor(), (original.dimensions.height / scale).floor()),
+        dimensions: VideoDimensions(
+          (original.dimensions.width / scale).floor(),
+          (original.dimensions.height / scale).floor(),
+        ),
         encoding: VideoEncoding(
           maxBitrate: math.max(
             150 * 1000,
@@ -316,10 +424,12 @@ class Utils {
       final size = dimensions.max();
       final rid = videoRids[i];
       if (e.encoding != null) {
-        result.add(e.encoding!.toRTCRtpEncoding(
-          rid: rid,
-          scaleResolutionDownBy: math.max(1, size / e.dimensions.max()),
-        ));
+        result.add(
+          e.encoding!.toRTCRtpEncoding(
+            rid: rid,
+            scaleResolutionDownBy: math.max(1, size / e.dimensions.max()),
+          ),
+        );
       }
     });
     return result;
@@ -332,10 +442,11 @@ class Utils {
     required List<VideoParameters> requestedPresets,
     required bool isScreenShare,
   }) {
-    final params = (requestedPresets.isNotEmpty
-            ? requestedPresets
-            : _computeDefaultSimulcastParams(isScreenShare: isScreenShare, original: original))
-        .sorted();
+    final params =
+        (requestedPresets.isNotEmpty
+                ? requestedPresets
+                : _computeDefaultSimulcastParams(isScreenShare: isScreenShare, original: original))
+            .sorted();
 
     if (params.isEmpty) {
       return [original];
@@ -373,8 +484,9 @@ class Utils {
 
     final rawScaleDownBy = inDimensions.max() / preset.dimensions.max();
     final clampedFramerate = math.min(presetEncoding.maxFramerate, topEncoding.maxFramerate);
-    final clampedBitrate =
-        rawScaleDownBy <= 1.0 ? math.min(presetEncoding.maxBitrate, topEncoding.maxBitrate) : presetEncoding.maxBitrate;
+    final clampedBitrate = rawScaleDownBy <= 1.0
+        ? math.min(presetEncoding.maxBitrate, topEncoding.maxBitrate)
+        : presetEncoding.maxBitrate;
 
     if (clampedFramerate == presetEncoding.maxFramerate && clampedBitrate == presetEncoding.maxBitrate) {
       return preset;
@@ -495,13 +607,15 @@ class Utils {
         final sm = ScalabilityMode(scalabilityMode);
         for (var i = 0; i < sm.spatial; i += 1) {
           // in legacy SVC, scaleResolutionDownBy cannot be set
-          encodings.add(rtc.RTCRtpEncoding(
-            rid: videoRids[2 - i],
-            maxBitrate: videoEncoding.maxBitrate ~/ math.pow(3, i),
-            maxFramerate: original.encoding!.maxFramerate,
-            priority: videoEncoding.bitratePriority?.toRtcpPriorityType() ?? rtc.RTCPriorityType.low,
-            networkPriority: videoEncoding.networkPriority?.toRtcpPriorityType(),
-          ));
+          encodings.add(
+            rtc.RTCRtpEncoding(
+              rid: videoRids[2 - i],
+              maxBitrate: videoEncoding.maxBitrate ~/ math.pow(3, i),
+              maxFramerate: original.encoding!.maxFramerate,
+              priority: videoEncoding.bitratePriority?.toRtcpPriorityType() ?? rtc.RTCPriorityType.low,
+              networkPriority: videoEncoding.networkPriority?.toRtcpPriorityType(),
+            ),
+          );
         }
       } else {
         encodings.add(videoEncoding.toRTCRtpEncoding());
@@ -562,7 +676,7 @@ class Utils {
           width: dimensions.width,
           height: dimensions.height,
           bitrate: 0,
-        )
+        ),
       ];
     }
 
@@ -571,12 +685,14 @@ class Utils {
       final List<lk_models.VideoLayer> layers = [];
       final maxBitrate = encodings[0].maxBitrate ?? 0;
       for (var i = 0; i < sm.spatial; i++) {
-        layers.add(lk_models.VideoLayer(
-          quality: lk_models.VideoQuality.valueOf(lk_models.VideoQuality.HIGH.value - i),
-          width: (dimensions.width / math.pow(2, i)).floor(),
-          height: (dimensions.height / math.pow(2, i)).floor(),
-          bitrate: (maxBitrate / math.pow(3, i)).ceil(),
-        ));
+        layers.add(
+          lk_models.VideoLayer(
+            quality: lk_models.VideoQuality.valueOf(lk_models.VideoQuality.HIGH.value - i),
+            width: (dimensions.width / math.pow(2, i)).floor(),
+            height: (dimensions.height / math.pow(2, i)).floor(),
+            bitrate: (maxBitrate / math.pow(3, i)).ceil(),
+          ),
+        );
       }
       return layers;
     }
@@ -598,10 +714,10 @@ class Utils {
 
   @internal
   static lk_models.VideoQuality? videoQualityForRid(String? rid) => {
-        'f': lk_models.VideoQuality.HIGH,
-        'h': lk_models.VideoQuality.MEDIUM,
-        'q': lk_models.VideoQuality.LOW,
-      }[rid];
+    'f': lk_models.VideoQuality.HIGH,
+    'h': lk_models.VideoQuality.MEDIUM,
+    'q': lk_models.VideoQuality.LOW,
+  }[rid];
 
   // makes a debounce func, with 1 param
   @internal
@@ -630,6 +746,30 @@ bool isSVCCodec(String codec) => ['vp9', 'av1'].contains(codec.toLowerCase());
 bool isVideoCodec(String codec) => ['vp8', 'vp9', 'av1', 'h264', 'h265'].contains(codec.toLowerCase());
 
 bool isAV1Codec(String codec) => codec.toLowerCase() == 'av1';
+
+/// Whether [codec] is being published as SVC-flavoured simulcast rather than as a single
+/// SVC stream: an `L1T*` scalability mode with simulcast on means the encodings are
+/// independent streams, not the spatial layers of one.
+bool isSVCSimulcast(String codec, VideoPublishOptions? options) =>
+    isSVCCodec(codec) && (options?.simulcast ?? false) && (options?.scalabilityMode?.startsWith('L1T') ?? false);
+
+/// The publish target the `x-google-start-bitrate` hint is derived from, in bps.
+///
+/// A single SVC stream declares its whole budget on the first encoding, so that one value is
+/// the target. Everything else — plain simulcast, and SVC published as simulcast — spreads
+/// the budget across independent encodings, so the target is their sum. Taking only the first
+/// encoding there would read the lowest simulcast layer (rids are ordered `q`, `h`, `f`) and
+/// understate the target by roughly an order of magnitude.
+@internal
+int computeStartTargetBitrate(String codec, VideoPublishOptions? options, List<rtc.RTCRtpEncoding>? encodings) {
+  if (encodings == null || encodings.isEmpty) {
+    return 0;
+  }
+  if (isSVCCodec(codec) && !isSVCSimulcast(codec, options)) {
+    return encodings.first.maxBitrate ?? 0;
+  }
+  return encodings.fold<int>(0, (sum, e) => sum + (e.maxBitrate ?? 0));
+}
 
 class ScalabilityMode {
   late num spatial;
@@ -762,8 +902,8 @@ int compareVersions(String v1, String v2) {
   return parts1.length == parts2.length
       ? 0
       : parts1.length < parts2.length
-          ? -1
-          : 1;
+      ? -1
+      : 1;
 }
 
 List<Uint8List> splitUtf8(String s, int n) {

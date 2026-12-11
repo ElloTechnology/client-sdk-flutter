@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io' show File;
 
+import 'package:meta/meta.dart';
+
 import '../data_stream/errors.dart';
 import '../data_stream/stream_reader.dart';
 import '../e2ee/options.dart';
@@ -20,12 +22,41 @@ class SendTextOptions {
   /// user defined attributes map that can carry additional info
   Map<String, String> attributes;
 
+  /// Whether to deflate-raw compress the payload when every recipient supports it. Defaults to
+  /// true; set false to opt out. Only honored on native platforms — web always sends uncompressed.
+  bool compress;
+
   SendTextOptions({
     this.topic,
     this.destinationIdentities = const [],
     this.attachments = const [],
     this.onProgress,
     this.attributes = const {},
+    this.compress = true,
+  });
+}
+
+/// Options for sending an in-memory byte payload with `sendBytes`.
+///
+/// Unlike a file send, nothing is inferred from the input: [name] defaults to `unknown` and the
+/// mime type to `application/octet-stream`.
+class SendBytesOptions {
+  String? topic;
+  String? name;
+  String? mimeType;
+  List<String> destinationIdentities = [];
+  Map<String, String> attributes;
+
+  /// See [SendTextOptions.compress].
+  bool compress;
+
+  SendBytesOptions({
+    this.topic,
+    this.name,
+    this.mimeType,
+    this.destinationIdentities = const [],
+    this.attributes = const {},
+    this.compress = true,
   });
 }
 
@@ -78,7 +109,8 @@ class StreamTextOptions {
   });
 
   @override
-  String toString() => '${runtimeType}'
+  String toString() =>
+      '${runtimeType}'
       '(topic: $topic, destinationIdentities: $destinationIdentities, '
       'streamId: $streamId, totalSize: $totalSize, type: $type, version: $version, '
       'replyToStreamId: $replyToStreamId, attachedStreamIds: $attachedStreamIds)';
@@ -106,7 +138,8 @@ class StreamBytesOptions {
   });
 
   @override
-  String toString() => '${runtimeType}'
+  String toString() =>
+      '${runtimeType}'
       '(name: $name, mimeType: $mimeType, topic: $topic, destinationIdentities: $destinationIdentities, '
       'attributes: $attributes, streamId: $streamId, totalSize: $totalSize, encryptionType: $encryptionType)';
 }
@@ -190,18 +223,19 @@ class ByteStreamInfo extends BaseStreamInfo {
     required String sendingParticipantIdentity,
     EncryptionType encryptionType = EncryptionType.kNone,
   }) : super(
-          id: id,
-          mimeType: mimeType,
-          topic: topic,
-          timestamp: timestamp,
-          size: size,
-          attributes: attributes,
-          sendingParticipantIdentity: sendingParticipantIdentity,
-          encryptionType: encryptionType,
-        );
+         id: id,
+         mimeType: mimeType,
+         topic: topic,
+         timestamp: timestamp,
+         size: size,
+         attributes: attributes,
+         sendingParticipantIdentity: sendingParticipantIdentity,
+         encryptionType: encryptionType,
+       );
 
   @override
-  String toString() => '${runtimeType}'
+  String toString() =>
+      '${runtimeType}'
       '(name: $name, id: $id, mimeType: $mimeType, topic: $topic, '
       'timestamp: $timestamp, size: $size, attributes: $attributes)';
 }
@@ -213,6 +247,7 @@ enum TextStreamOperationType {
   delete,
   reaction;
 
+  @internal
   static TextStreamOperationType? fromPBType(lk_models.DataStream_OperationType? type) {
     if (type == null) return TextStreamOperationType.create;
     switch (type) {
@@ -229,6 +264,7 @@ enum TextStreamOperationType {
     }
   }
 
+  @internal
   lk_models.DataStream_OperationType toPBType() {
     switch (this) {
       case TextStreamOperationType.create:
@@ -274,18 +310,19 @@ class TextStreamInfo extends BaseStreamInfo {
     required String sendingParticipantIdentity,
     EncryptionType encryptionType = EncryptionType.kNone,
   }) : super(
-          id: id,
-          mimeType: mimeType,
-          topic: topic,
-          timestamp: timestamp,
-          size: size,
-          attributes: attributes,
-          encryptionType: encryptionType,
-          sendingParticipantIdentity: sendingParticipantIdentity,
-        );
+         id: id,
+         mimeType: mimeType,
+         topic: topic,
+         timestamp: timestamp,
+         size: size,
+         attributes: attributes,
+         encryptionType: encryptionType,
+         sendingParticipantIdentity: sendingParticipantIdentity,
+       );
 
   @override
-  String toString() => '${runtimeType}'
+  String toString() =>
+      '${runtimeType}'
       '(id: $id, mimeType: $mimeType, topic: $topic, '
       'timestamp: $timestamp, size: $size, attributes: $attributes)';
 }
