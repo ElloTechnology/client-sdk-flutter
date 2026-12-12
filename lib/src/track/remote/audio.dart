@@ -14,6 +14,7 @@
 
 import 'package:collection/collection.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
+import 'package:meta/meta.dart';
 
 import '../../events.dart';
 import '../../internal/events.dart';
@@ -28,15 +29,18 @@ import 'remote.dart';
 
 class RemoteAudioTrack extends RemoteTrack with AudioTrack, RemoteAudioManagementMixin {
   String? _deviceId;
-  RemoteAudioTrack(TrackSource source, rtc.MediaStream stream, rtc.MediaStreamTrack track,
-      {rtc.RTCRtpReceiver? receiver})
-      : super(
-          TrackType.AUDIO,
-          source,
-          stream,
-          track,
-          receiver: receiver,
-        );
+  RemoteAudioTrack(
+    TrackSource source,
+    rtc.MediaStream stream,
+    rtc.MediaStreamTrack track, {
+    rtc.RTCRtpReceiver? receiver,
+  }) : super(
+         TrackType.AUDIO,
+         source,
+         stream,
+         track,
+         receiver: receiver,
+       );
 
   @override
   Future<bool> start() async {
@@ -72,6 +76,7 @@ class RemoteAudioTrack extends RemoteTrack with AudioTrack, RemoteAudioManagemen
     _deviceId = deviceId;
   }
 
+  @internal
   AudioReceiverStats? prevStats;
 
   num? _currentBitrate;

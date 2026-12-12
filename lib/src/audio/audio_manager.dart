@@ -14,6 +14,8 @@
 
 import 'dart:async';
 
+import 'package:flutter/services.dart' show PlatformException;
+
 import 'package:meta/meta.dart';
 
 import '../logger.dart';
@@ -21,6 +23,7 @@ import '../support/native.dart';
 import '../support/platform.dart';
 import 'android_audio_session_adapter.dart';
 import 'audio_engine_availability.dart';
+import 'audio_engine_error.dart';
 import 'audio_processing_state.dart';
 import 'audio_session.dart';
 import 'audio_session_policy.dart';
@@ -116,6 +119,7 @@ class AudioManager {
 
   bool get _isSessionActivationEnabled => _managementMode != AudioSessionManagementMode.externalCallSystem;
 
+  @internal
   @visibleForTesting
   void resetForTest() {
     _options = const AudioSessionOptions.communication();
@@ -214,16 +218,23 @@ class AudioManager {
   /// cross-platform code.
   ///
   /// Throws if the native side rejects the change, so callers never assume
-  /// the engine is gated when it is not.
+  /// the engine is gated when it is not. Enabling input requires microphone
+  /// permission, which is not requested here: a [TrackCreateException] is
+  /// thrown when it is missing, and an [AudioSessionException] when the audio
+  /// session does not permit recording (iOS only; macOS has no audio session).
   ///
   /// Experimental: this API may change in a future release.
   @experimental
   Future<void> setEngineAvailability(AudioEngineAvailability availability) async {
     if (!lkPlatformIsApple()) return;
-    await Native.setEngineAvailability(
-      isInputAvailable: availability.isInputAvailable,
-      isOutputAvailable: availability.isOutputAvailable,
-    );
+    try {
+      await Native.setEngineAvailability(
+        isInputAvailable: availability.isInputAvailable,
+        isOutputAvailable: availability.isOutputAvailable,
+      );
+    } on PlatformException catch (error) {
+      throw audioEngineExceptionFrom(error) ?? error;
+    }
   }
 
   /// Selects whether LiveKit manages the platform audio session automatically.
@@ -337,6 +348,24 @@ class AudioManager {
     }
   }
 
+  /// Pushes the current resolved policy to native before a local recording
+  /// starts (pre-connect audio, pre-join microphone), so the session comes
+  /// from the real Dart policy instead of the native built-in preset. The
+  /// preset remains as a fallback for engine starts that happen before the
+  /// Flutter side exists (e.g. a CallKit killed-state wake).
+  ///
+  /// In automatic mode with the engine idle this only caches the policy
+  /// natively; it is applied on engine start. iOS only: manual mode (app owns
+  /// the session) and other platforms are untouched.
+  @internal
+  Future<void> ensureAppleAudioSessionPolicy() async {
+    if (!lkPlatformIs(PlatformType.iOS)) return;
+    await _syncAppleAudioSessionManagementMode();
+    if (_isAutomaticConfigurationEnabled) {
+      await _configureAppleAudioSession(_options);
+    }
+  }
+
   Future<void> _syncAppleAudioSessionManagementMode() async {
     if (lkPlatformIs(PlatformType.iOS)) {
       await Native.setAppleAudioSessionAutomaticManagementEnabled(
@@ -373,11 +402,11 @@ class AudioManager {
   }
 
   ResolvedAudioSessionPolicy _resolvedAudioSessionPolicy(AudioSessionOptions options) => ResolvedAudioSessionPolicy(
-        options: options,
-        preferSpeakerOutput: _preferSpeakerOutput,
-        forceSpeakerOutput: _forceSpeakerOutput && _preferSpeakerOutput,
-        automatic: _isAutomaticConfigurationEnabled,
-      );
+    options: options,
+    preferSpeakerOutput: _preferSpeakerOutput,
+    forceSpeakerOutput: _forceSpeakerOutput && _preferSpeakerOutput,
+    automatic: _isAutomaticConfigurationEnabled,
+  );
 
   /// How microphone input is muted on iOS/macOS.
   ///
@@ -414,13 +443,91 @@ class AudioManager {
   /// Bluetooth headsets).
   ///
   /// Throws if the native side rejects the change, so callers never assume
-  /// a muting behavior that is not actually in effect.
+  /// a muting behavior that is not actually in effect. A mode change can
+  /// rebuild the audio engine, so like [setEngineAvailability] it throws a
+  /// [TrackCreateException] when microphone permission is missing and an
+  /// [AudioSessionException] when the audio session does not permit recording
+  /// (iOS only; macOS has no audio session).
   ///
   /// This is engine-wide state. Prefer setting it once before connecting.
   Future<void> setMicrophoneMuteMode(MicrophoneMuteMode mode) async {
     if (mode == MicrophoneMuteMode.unknown) return;
     if (!lkPlatformIsApple()) return;
-    await Native.setMicrophoneMuteMode(mode.name);
+    try {
+      await Native.setMicrophoneMuteMode(mode.name);
+    } on PlatformException catch (error) {
+      throw audioEngineExceptionFrom(error) ?? error;
+    }
+  }
+
+  /// Whether Apple's platform voice processing is allowed. Always true off
+  /// iOS/macOS, where the policy does not apply.
+  ///
+  /// Experimental: this API may change in a future release.
+  @experimental
+  Future<bool> isPlatformVoiceProcessingAllowed() async {
+    if (!lkPlatformIsApple()) return true;
+    return Native.isPlatformVoiceProcessingAllowed();
+  }
+
+  /// Sets whether Apple's platform voice processing (Voice Processing I/O) may
+  /// be used. Defaults to true. A no-op off iOS/macOS.
+  ///
+  /// When set to false, voice processing resolves to WebRTC's software
+  /// implementation: [AudioProcessingMode.automatic] falls back to software and
+  /// [AudioProcessingMode.platform] is rejected. Any VPIO path currently
+  /// requested is torn down.
+  ///
+  /// Use this when the app must guarantee Voice Processing I/O is never used —
+  /// most often to keep remote playback at media loudness on iOS. Apple
+  /// documents that a session using a chat mode (`voiceChat`/`videoChat`/
+  /// `gameChat`) without Voice Processing I/O gets reduced processing and "a
+  /// lower playback level", so LiveKit only keeps a chat mode while VPIO is
+  /// supplying the compensating loudness stage. Disallowing VPIO moves capture
+  /// to the `default` mode, which stays on the device's media volume instead of
+  /// its separate call volume.
+  ///
+  /// This is a process-wide policy, not a per-capture preference: on iOS the
+  /// audio device module and the audio session are shared by every track, so
+  /// two local tracks cannot resolve to different voice processing
+  /// implementations. [AudioCaptureOptions]' `*Mode` fields remain the
+  /// per-capture expression of the same intent, but today the audio device
+  /// module resolves a capture-time [AudioProcessingMode.software] request back
+  /// to the platform path, so only this policy reliably keeps Voice Processing
+  /// I/O out of the way. Verify either with [getAudioProcessingState], which
+  /// reports requested versus effective implementation.
+  ///
+  /// Set this before capture starts — ideally once at startup, before
+  /// connecting. Changing it mid-capture tears down the live VPIO path and
+  /// reconfigures the session underneath an active call.
+  ///
+  /// Like [setMicrophoneMuteMode] this reaches the audio device module, which
+  /// exists once WebRTC has initialized: through `LiveKitClient.initialize()`,
+  /// or lazily on the first WebRTC call, such as when a room connects. Calling
+  /// either of these before that throws
+  /// `rejectedPlatformUnavailable`, so an app setting this at startup should
+  /// await `LiveKitClient.initialize()` first.
+  ///
+  /// The trade-off is deliberate: WebRTC's software echo cancellation replaces
+  /// Apple's, which is tuned per device and generally performs better on the
+  /// built-in speaker and microphone. Prefer leaving platform voice processing
+  /// allowed unless media playback loudness during capture matters more.
+  ///
+  /// Throws if the native side rejects the change, so callers never assume
+  /// software processing is in effect when it is not. Like
+  /// [setMicrophoneMuteMode] this can rebuild the audio engine, so it throws a
+  /// [TrackCreateException] when microphone permission is missing and an
+  /// [AudioSessionException] when the audio session does not permit recording.
+  ///
+  /// Experimental: this API may change in a future release.
+  @experimental
+  Future<void> setPlatformVoiceProcessingAllowed(bool allowed) async {
+    if (!lkPlatformIsApple()) return;
+    try {
+      await Native.setPlatformVoiceProcessingAllowed(allowed);
+    } on PlatformException catch (error) {
+      throw audioEngineExceptionFrom(error) ?? error;
+    }
   }
 
   /// Diagnostic snapshot of the resolved audio processing state.

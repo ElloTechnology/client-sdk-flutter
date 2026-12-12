@@ -48,10 +48,12 @@ class AudioVisualizerNative extends AudioVisualizer {
 
     _eventChannel = EventChannel('io.livekit.audio.visualizer/eventChannel-$trackId-$visualizerId');
     _streamSubscription = _eventChannel?.receiveBroadcastStream().listen((event) {
-      events.emit(AudioVisualizerEvent(
-        track: _audioTrack!,
-        event: event,
-      ));
+      events.emit(
+        AudioVisualizerEvent(
+          track: _audioTrack!,
+          event: event,
+        ),
+      );
     });
   }
 

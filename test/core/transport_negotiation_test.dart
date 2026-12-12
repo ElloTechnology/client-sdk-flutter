@@ -112,9 +112,9 @@ void main() {
       final transport = await _transportWith(pc);
 
       var offerSent = false;
-      transport.onOffer = (_) => offerSent = true;
+      transport.onOffer = (_, _) => offerSent = true;
       Object? reportedFailure;
-      transport.onNegotiationFailed = (error, stackTrace) => reportedFailure = error;
+      transport.onNegotiationError = (error) => reportedFailure = error;
 
       final negotiation = transport.createAndSendOffer();
       await pc.offerRequested.future;
@@ -133,9 +133,9 @@ void main() {
       final transport = await _transportWith(pc);
 
       var offerSent = false;
-      transport.onOffer = (_) => offerSent = true;
+      transport.onOffer = (_, _) => offerSent = true;
       Object? reportedFailure;
-      transport.onNegotiationFailed = (error, stackTrace) => reportedFailure = error;
+      transport.onNegotiationError = (error) => reportedFailure = error;
 
       final negotiation = transport.createAndSendOffer();
       await pc.localDescriptionRequested.future;
@@ -160,10 +160,10 @@ void main() {
   group('debounced negotiate failure reporting (XP-3069)', () {
     test('reports a genuine setLocalDescription failure to onNegotiationFailed', () async {
       final transport = await _transportWith(_FailingLocalDescriptionPeerConnection());
-      transport.onOffer = (_) {};
+      transport.onOffer = (_, _) {};
 
       final failure = Completer<Object>();
-      transport.onNegotiationFailed = (error, stackTrace) => failure.complete(error);
+      transport.onNegotiationError = (error) => failure.complete(error);
 
       transport.negotiate(null);
 
@@ -175,10 +175,10 @@ void main() {
     test('does not report a native call that rejects because of disposal', () async {
       final pc = _GatedOfferPeerConnection()..rejectOffer = true;
       final transport = await _transportWith(pc);
-      transport.onOffer = (_) {};
+      transport.onOffer = (_, _) {};
 
       Object? reportedFailure;
-      transport.onNegotiationFailed = (error, stackTrace) => reportedFailure = error;
+      transport.onNegotiationError = (error) => reportedFailure = error;
 
       transport.negotiate(null);
       await pc.offerRequested.future;
@@ -210,10 +210,10 @@ void main() {
         }
       });
 
-      final onNegotiationFailed = container.engine.publisher?.onNegotiationFailed;
-      expect(onNegotiationFailed, isNotNull, reason: 'engine must wire the publisher failure callback');
+      final onNegotiationError = container.engine.publisher?.onNegotiationError;
+      expect(onNegotiationError, isNotNull, reason: 'engine must wire the publisher failure callback');
 
-      onNegotiationFailed!(NegotiationError('setLocalDescription peerConnection is null'), StackTrace.current);
+      onNegotiationError!(NegotiationError('setLocalDescription peerConnection is null'));
 
       await reconnectAttempt.future;
       expect(container.engine.fullReconnectOnNext, isTrue);

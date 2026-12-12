@@ -17,13 +17,13 @@ import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'audio/audio_manager.dart';
 import 'audio/audio_session.dart';
 import 'support/native.dart';
-import 'support/platform.dart' show PlatformType, lkPlatformIs, lkPlatformIsMobile;
+import 'support/platform.dart' show PlatformType, lkPlatformIs, lkPlatformIsMobile, lkPlatformIsDesktop;
 import 'support/webrtc_initialize_options.dart';
 
 /// Main entry point to connect to a room.
 /// {@category Room}
 class LiveKitClient {
-  static const version = '2.10.0';
+  static const version = '2.15.0';
 
   /// Initialize the WebRTC plugin.
   ///
@@ -48,9 +48,15 @@ class LiveKitClient {
   /// [AudioManager.setAudioSessionOptions]. A future SDK/WebRTC integration may
   /// make those Android playout attributes runtime-updatable; for now, pass them
   /// here before WebRTC initializes.
+  ///
+  /// [enableWARP] and [zeroPlayoutDelay] are enabled by default on native
+  /// platforms. Pass `false` to opt out. They are applied only through this
+  /// call, so an app that never calls [initialize] keeps WebRTC's defaults.
   static Future<void> initialize({
     bool bypassVoiceProcessing = false,
     AudioSessionOptions? initialAudioSessionOptions,
+    bool enableWARP = true,
+    bool zeroPlayoutDelay = true,
   }) async {
     if (lkPlatformIsMobile()) {
       // bypassVoiceProcessing controls only WebRTC voice processing. Android
@@ -62,11 +68,23 @@ class LiveKitClient {
           bypassVoiceProcessing: bypassVoiceProcessing,
           initialAudioSessionOptions: initialAudioSessionOptions,
           includeAndroidAudioConfiguration: lkPlatformIs(PlatformType.android),
+          enableWARP: enableWARP,
+          zeroPlayoutDelay: zeroPlayoutDelay,
         ),
       );
       if (lkPlatformIs(PlatformType.android) && initialAudioSessionOptions != null) {
         AudioManager.instance.setInitialAudioSessionOptions(initialAudioSessionOptions);
       }
+    } else if (lkPlatformIsDesktop()) {
+      await rtc.WebRTC.initialize(
+        options: liveKitWebRTCInitializeOptions(
+          bypassVoiceProcessing: false,
+          initialAudioSessionOptions: null,
+          includeAndroidAudioConfiguration: false,
+          enableWARP: enableWARP,
+          zeroPlayoutDelay: zeroPlayoutDelay,
+        ),
+      );
     }
   }
 }

@@ -14,7 +14,8 @@
 
 // ignore_for_file: constant_identifier_names
 
-import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/widgets.dart';
 
 import '../extensions.dart';
 import '../participant/participant.dart';
@@ -51,7 +52,12 @@ enum ClientProtocolVersion implements Comparable<ClientProtocolVersion> {
   v0(0),
 
   /// Spec: `CLIENT_PROTOCOL_DATA_STREAM_RPC`. Supports RPC v2 (data-stream payloads).
-  v1(1);
+  v1(1),
+
+  /// Spec: `CLIENT_PROTOCOL_DATA_STREAM_V2`. Understands data streams v2 — in particular
+  /// single-packet inline sends. Crossing this threshold is a baseline commitment with no opt-out;
+  /// optional v2 features such as compression are negotiated separately via [ClientCapability].
+  v2(2);
 
   const ClientProtocolVersion(this.wireValue);
 
@@ -61,11 +67,16 @@ enum ClientProtocolVersion implements Comparable<ClientProtocolVersion> {
   /// The highest version this SDK build supports. Used as the default for
   /// [ConnectOptions.clientProtocolVersion] and in tests that need to advertise
   /// "the current SDK".
-  static const ClientProtocolVersion current = v1;
+  ///
+  /// Web stays at [v1]: data streams v2 is implemented by the Rust core, which cannot run in a
+  /// browser. Advertising a lower protocol there is what makes a v2 sender fall back to
+  /// uncompressed multi-packet framing, which the Dart implementation understands.
+  static const ClientProtocolVersion current = kIsWeb ? v1 : v2;
 
   /// Maps wire values to the highest protocol version this SDK can use.
   static ClientProtocolVersion fromIntValue(int? value) {
     if (value == null) return v0;
+    if (value >= v2.wireValue) return v2;
     if (value >= v1.wireValue) return v1;
     return v0;
   }
@@ -149,35 +160,77 @@ enum StreamState {
   active,
 }
 
-/// Why a [Room] disconnected.
+/// The reason a participant was disconnected from the room.
 ///
-/// The first eight values mirror server-sent protocol reasons; `disconnected`,
-/// `signalingConnectionFailure` and `reconnectAttemptsExceeded` are synthesized
-/// by this SDK and have no protocol counterpart. Values are appended rather than
-/// interleaved so that persisted or transmitted `index` values stay stable.
-///
-/// A protocol reason newer than this SDK's generated protobuf degrades to
-/// [unknown]; see `DisconnectReasonExt.toSDKType`.
+/// Most values mirror the server's disconnect reasons from the LiveKit
+/// protocol. [disconnected], [signalingConnectionFailure] and
+/// [reconnectAttemptsExceeded] are produced by this SDK for client side
+/// conditions and are never sent by the server.
 enum DisconnectReason {
   unknown,
+
+  /// The client initiated the disconnect.
   clientInitiated,
+
+  /// Another participant with the same identity has joined the room.
   duplicateIdentity,
+
+  /// The server instance is shutting down.
   serverShutdown,
+
+  /// RoomService.RemoveParticipant was called.
   participantRemoved,
+
+  /// RoomService.DeleteRoom was called.
   roomDeleted,
+
+  /// The client attempted to resume a session, but the server is not aware
+  /// of it.
   stateMismatch,
+
+  /// The client was unable to connect fully.
   joinFailure,
+
+  /// The signaling connection was closed. Client side, not sent by the
+  /// server.
   disconnected,
+
+  /// The signaling connection could not be established. Client side, not
+  /// sent by the server.
   signalingConnectionFailure,
+
+  /// The client gave up reconnecting after exhausting all attempts. Client
+  /// side, not sent by the server.
   reconnectAttemptsExceeded,
+
+  /// Cloud only. The server requested the participant to migrate the
+  /// connection elsewhere.
   migration,
+
+  /// The signal websocket was closed unexpectedly.
   signalClose,
+
+  /// The room was closed, due to all Standard and Ingress participants
+  /// having left. Distinct from [roomDeleted], which is an explicit
+  /// RoomService.DeleteRoom call.
   roomClosed,
+
+  /// SIP callee did not respond in time.
   userUnavailable,
+
+  /// SIP callee rejected the call (busy).
   userRejected,
+
+  /// SIP protocol failure or unexpected response.
   sipTrunkFailure,
+
+  /// The server timed out the participant session.
   connectionTimeout,
+
+  /// Media stream failure or media timeout.
   mediaFailure,
+
+  /// The agent encountered an error.
   agentError,
 }
 
@@ -197,12 +250,32 @@ enum RTCIceTransportPolicy {
   relay,
 }
 
+/// The continualGatheringPolicy used for [RTCConfiguration].
+///
+/// Native platforms only (iOS, macOS, Android); other platforms ignore it.
+enum RTCContinualGatheringPolicy {
+  /// Gather ICE candidates once, when the connection is set up. Candidates for a
+  /// network that appears later only arrive with an ICE restart.
+  gatherOnce,
+
+  /// Keep gathering ICE candidates for the lifetime of the connection, so a new
+  /// network (for example switching from Wi-Fi to cellular) is picked up without
+  /// waiting for an ICE restart.
+  gatherContinually,
+}
+
 @immutable
 class RTCConfiguration {
   final int? iceCandidatePoolSize;
   final List<RTCIceServer>? iceServers;
   final RTCIceTransportPolicy? iceTransportPolicy;
   final bool? encodedInsertableStreams;
+
+  /// When left unset, the SDK uses [RTCContinualGatheringPolicy.gatherContinually],
+  /// matching the LiveKit Swift, Android and JS SDKs.
+  ///
+  /// Ignored on web and desktop platforms other than macOS.
+  final RTCContinualGatheringPolicy? continualGatheringPolicy;
 
   /// Allows DSCP (Differentiated Services Code Point) codes to be set on
   /// outgoing packets for network level QoS.
@@ -219,12 +292,13 @@ class RTCConfiguration {
     this.iceTransportPolicy,
     this.encodedInsertableStreams,
     this.isDscpEnabled,
+    this.continualGatheringPolicy,
   });
 
   Map<String, dynamic> toMap() {
     final iceServersMap = <Map<String, dynamic>>[
       if (iceServers != null)
-        for (final e in iceServers!) e.toMap()
+        for (final e in iceServers!) e.toMap(),
     ];
 
     return <String, dynamic>{
@@ -235,6 +309,7 @@ class RTCConfiguration {
       if (iceServersMap.isNotEmpty) 'iceServers': iceServersMap,
       if (iceCandidatePoolSize != null) 'iceCandidatePoolSize': iceCandidatePoolSize,
       if (iceTransportPolicy != null) 'iceTransportPolicy': iceTransportPolicy!.toStringValue(),
+      if (continualGatheringPolicy != null) 'continualGatheringPolicy': continualGatheringPolicy!.toStringValue(),
     };
   }
 
@@ -245,14 +320,15 @@ class RTCConfiguration {
     RTCIceTransportPolicy? iceTransportPolicy,
     bool? encodedInsertableStreams,
     bool? isDscpEnabled,
-  }) =>
-      RTCConfiguration(
-        iceCandidatePoolSize: iceCandidatePoolSize ?? this.iceCandidatePoolSize,
-        iceServers: iceServers ?? this.iceServers,
-        iceTransportPolicy: iceTransportPolicy ?? this.iceTransportPolicy,
-        encodedInsertableStreams: encodedInsertableStreams ?? this.encodedInsertableStreams,
-        isDscpEnabled: isDscpEnabled ?? this.isDscpEnabled,
-      );
+    RTCContinualGatheringPolicy? continualGatheringPolicy,
+  }) => RTCConfiguration(
+    iceCandidatePoolSize: iceCandidatePoolSize ?? this.iceCandidatePoolSize,
+    iceServers: iceServers ?? this.iceServers,
+    iceTransportPolicy: iceTransportPolicy ?? this.iceTransportPolicy,
+    encodedInsertableStreams: encodedInsertableStreams ?? this.encodedInsertableStreams,
+    isDscpEnabled: isDscpEnabled ?? this.isDscpEnabled,
+    continualGatheringPolicy: continualGatheringPolicy ?? this.continualGatheringPolicy,
+  );
 }
 
 @immutable
@@ -268,10 +344,10 @@ class RTCIceServer {
   });
 
   Map<String, dynamic> toMap() => <String, dynamic>{
-        if (urls?.isNotEmpty ?? false) 'urls': urls,
-        if (username?.isNotEmpty ?? false) 'username': username,
-        if (credential?.isNotEmpty ?? false) 'credential': credential,
-      };
+    if (urls?.isNotEmpty ?? false) 'urls': urls,
+    if (username?.isNotEmpty ?? false) 'username': username,
+    if (credential?.isNotEmpty ?? false) 'credential': credential,
+  };
 }
 
 @immutable
@@ -318,8 +394,8 @@ class AdaptiveStreamPixelDensity {
   /// `2.0`, `2.75`). The effective value is capped at [maxDensity] (3x) when
   /// resolved.
   const AdaptiveStreamPixelDensity.fixed(double density)
-      : assert(density > 0, 'density must be positive'),
-        value = density;
+    : assert(density > 0, 'density must be positive'),
+      value = density;
 
   /// Resolves the effective multiplier, capped at [maxDensity]. For [auto],
   /// falls back to the supplied [devicePixelRatio].

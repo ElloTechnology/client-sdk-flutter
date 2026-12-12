@@ -20,6 +20,8 @@ import 'package:collection/collection.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:meta/meta.dart';
 
+import '../../audio/audio_engine_error.dart';
+import '../../audio/audio_manager.dart';
 import '../../events.dart';
 import '../../internal/events.dart';
 import '../../logger.dart';
@@ -32,6 +34,19 @@ import '../../types/other.dart';
 import '../audio_management.dart';
 import '../options.dart' as track_options;
 import 'local.dart';
+
+/// The processing options the audio device module is started with for [options].
+///
+/// `bypassVoiceProcessing` already strips every processing constraint in
+/// [AudioCaptureOptions.toMediaConstraintsMap], so the audio device module has
+/// to hear the same thing. Otherwise it keeps Apple voice processing requested
+/// and the session stays on a chat mode, where Apple documents that an app not
+/// using Voice Processing I/O gets reduced processing and "a lower playback
+/// level" — leaving remote audio close to inaudible.
+@internal
+track_options.AudioProcessingOptions resolveCaptureProcessingOptions(
+  track_options.AudioCaptureOptions options,
+) => Native.bypassVoiceProcessing ? const track_options.AudioProcessingOptions.noProcessing() : options.processing;
 
 class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMixin {
   // Options used for this track
@@ -69,30 +84,42 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
     _throwIfAudioProcessingFailed(response);
 
     currentOptions = nextOptions;
-    events.emit(LocalTrackOptionsUpdatedEvent(
-      track: this,
-      options: currentOptions,
-    ));
+    events.emit(
+      LocalTrackOptionsUpdatedEvent(
+        track: this,
+        options: currentOptions,
+      ),
+    );
   }
 
   num? _currentBitrate;
   num? get currentBitrate => _currentBitrate;
 
+  @internal
   AudioSenderStats? prevStats;
 
   @override
   Future<void> startCapture() async {
     await super.startCapture();
     if (lkPlatformSupportsExplicitAudioRecordingStart()) {
+      // Recording can start before any policy push (pre-connect audio,
+      // pre-join mic). Hand native the resolved Dart policy first — cache-only
+      // while the engine is idle — so the session is not left to the native
+      // built-in preset.
+      await AudioManager.instance.ensureAppleAudioSessionPolicy();
       try {
         // Match Swift: start the ADM before publishing so capture-time audio
         // processing options are applied before WebRTC opens the microphone.
-        await Native.startLocalRecording(currentOptions.processing.toMap());
+        await Native.startLocalRecording(resolveCaptureProcessingOptions(currentOptions).toMap());
       } on PlatformException catch (error) {
-        throw track_options.AudioProcessingException(
-          _audioProcessingFailureReason(error.code),
-          error.message ?? '',
-        );
+        // Missing microphone permission or an audio session that does not
+        // permit recording are not audio processing failures, so they surface
+        // as their own exception types.
+        throw audioEngineExceptionFrom(error) ??
+            track_options.AudioProcessingException(
+              _audioProcessingFailureReason(error.code),
+              error.message ?? '',
+            );
       }
     }
   }
@@ -165,11 +192,11 @@ class LocalAudioTrack extends LocalTrack with AudioTrack, LocalAudioManagementMi
     rtc.MediaStreamTrack track,
     this.currentOptions,
   ) : super(
-          TrackType.AUDIO,
-          source,
-          stream,
-          track,
-        );
+        TrackType.AUDIO,
+        source,
+        stream,
+        track,
+      );
 
   /// Creates a new audio track from the default audio input device.
   static Future<LocalAudioTrack> create([
