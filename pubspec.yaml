@@ -57,8 +57,8 @@ dependencies:
   flutter_webrtc:
     git:
       url: https://github.com/ElloTechnology/flutter-webrtc.git
-      # branch tamir/xp-6584-rebase-1.7.0 at pin time
-      ref: 795622ba6941b66d5419496d5a75aec69bfa9a59
+      # branch ello/main at pin time
+      ref: 44e7223b42760ad22f98675060c45d0e502355f2
   dart_webrtc: ^1.9.0
 
   # Rust core (livekit-ffi), delivered as a bundled cdylib via Native Assets.

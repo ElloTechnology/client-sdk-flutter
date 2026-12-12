@@ -120,6 +120,14 @@ void main() {
         expect(sent.where((p) => p.hasStreamTrailer()), hasLength(1));
         expect(sent.where((p) => p.hasStreamChunk()).length, greaterThan(1));
       });
+
+      test('disconnecting while a writer is open does not leak an unhandled error', () async {
+        final writer = await streams().streamBytes(StreamBytesOptions(topic: 'files'));
+        await writer.write(Uint8List.fromList([1, 2, 3]));
+
+        await container.room.disconnect();
+        await pumpEventQueue();
+      });
     });
   }
 }

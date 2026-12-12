@@ -502,7 +502,11 @@ class WebDataStreams implements DataStreams {
   /// writer closes normally.
   Future<void> Function() _closeOnEngineClose(WritableStream<dynamic> writableStream) {
     final cancel = _room.engine.events.once<EngineClosingEvent>((_) {
-      unawaited(writableStream.close());
+      unawaited(
+        writableStream.close().catchError((Object error, StackTrace stackTrace) {
+          logger.fine('Ignoring stream writer close error during engine shutdown: $error');
+        }),
+      );
     });
     return () async => cancel?.call();
   }
