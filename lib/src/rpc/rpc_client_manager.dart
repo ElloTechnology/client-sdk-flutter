@@ -19,6 +19,7 @@ import 'package:meta/meta.dart';
 import 'package:uuid/uuid.dart';
 
 import '../core/room.dart';
+import '../data_stream/errors.dart';
 import '../data_stream/stream_reader.dart';
 import '../logger.dart';
 import '../participant/local.dart';
@@ -231,7 +232,17 @@ class RpcClientManager {
       return;
     }
 
-    final payload = await reader.readAll();
+    final String payload;
+    try {
+      payload = await reader.readAll();
+    } on DataStreamError catch (error) {
+      // The rest of the response is not coming, so the caller fails now rather than when its
+      // timer runs out. The code stays the one that timer reports: the recipient answered, so
+      // its handler ran, and a caller must not take this for a request that was never delivered.
+      logger.warning('v2 RPC response for request $requestId was interrupted ($error)');
+      _complete(requestId, error: RpcError.builtIn(RpcError.responseTimeout));
+      return;
+    }
     _complete(requestId, payload: payload);
   }
 

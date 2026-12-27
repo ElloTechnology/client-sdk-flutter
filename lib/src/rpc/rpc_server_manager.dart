@@ -16,6 +16,7 @@ import 'package:meta/meta.dart';
 
 import '../core/engine.dart';
 import '../core/room.dart';
+import '../data_stream/errors.dart';
 import '../data_stream/stream_reader.dart';
 import '../logger.dart';
 import '../participant/local.dart';
@@ -56,7 +57,7 @@ class RpcServerManager {
     num responseTimeoutMs,
     num version,
   ) =>
-      _serve(requestId, () async {
+      _serve(requestId, method, () async {
         await _publishAck(destinationIdentity: callerIdentity, requestId: requestId);
 
         if (version != kRpcVersion) {
@@ -99,7 +100,7 @@ class RpcServerManager {
 
     final responseTimeoutMs = int.tryParse(timeoutMsStr) ?? 0;
 
-    await _serve(requestId, () async {
+    await _serve(requestId, method, () async {
       // Send ack first so the caller cancels its 7s ack timer even if the payload is huge
       // or no handler is registered for this method.
       await _publishAck(destinationIdentity: callerIdentity, requestId: requestId);
@@ -126,11 +127,21 @@ class RpcServerManager {
   /// fully reconnecting), neither can reach the caller any more, and the
   /// caller's own ack or response timeout reports the loss. The request then
   /// ends here instead of failing the SDK listener that delivered it, which
-  /// would raise the reset into the host application's zone. Every other
-  /// failure still propagates.
-  Future<void> _serve(String requestId, Future<void> Function() serve) async {
+  /// would raise the reset into the host application's zone.
+  ///
+  /// A v2 request and its reply also travel over data streams, which fail with
+  /// a [DataStreamError] when they are cut off: the room cleans up, the caller
+  /// leaves, or chunks go missing. The same reasoning applies, but the room can
+  /// still be connected, so the loss is logged as a warning. No error packet is
+  /// sent, because the caller's timeout is the outcome it knows to retry.
+  ///
+  /// Every other failure still propagates. A handler's own errors never get
+  /// here: [_dispatch] turns them into error responses.
+  Future<void> _serve(String requestId, String method, Future<void> Function() serve) async {
     try {
       await serve();
+    } on DataStreamError catch (error) {
+      logger.warning('RPC request $requestId ($method) dropped: its data stream was interrupted ($error)');
     } catch (error, stackTrace) {
       if (!isPublisherConnectionReset(error)) {
         Error.throwWithStackTrace(error, stackTrace);
