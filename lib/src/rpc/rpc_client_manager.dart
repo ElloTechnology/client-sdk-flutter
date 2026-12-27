@@ -239,7 +239,7 @@ class RpcClientManager {
       // The rest of the response is not coming, so the caller fails now rather than when its
       // timer runs out. The code stays the one that timer reports: the recipient answered, so
       // its handler ran, and a caller must not take this for a request that was never delivered.
-      logger.warning('v2 RPC response for request $requestId was interrupted ($error)');
+      logger.warning('RPC response for request $requestId dropped: its data stream failed ($error)');
       _complete(requestId, error: RpcError.builtIn(RpcError.responseTimeout));
       return;
     }

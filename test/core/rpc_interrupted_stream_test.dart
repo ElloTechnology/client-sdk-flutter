@@ -59,7 +59,27 @@ void main() {
   void endStream(E2EContainer c, String id) =>
       c.deliverInboundDataPacket(packet()..streamTrailer = lk_models.DataStream_Trailer(streamId: id));
 
+  /// Gives something that must not happen time to happen.
   Future<void> settle() => Future<void>.delayed(const Duration(milliseconds: 200));
+
+  /// Waits for [condition], for less time than any RPC timeout in these tests.
+  Future<void> waitUntil(bool Function() condition) async {
+    final deadline = DateTime.now().add(const Duration(seconds: 5));
+    while (!condition()) {
+      if (DateTime.now().isAfter(deadline)) fail('condition not met within 5 seconds');
+      await Future<void>.delayed(const Duration(milliseconds: 5));
+    }
+  }
+
+  /// Collects the warnings whose message starts with [prefix].
+  List<String> warningsStartingWith(String prefix) {
+    final messages = <String>[];
+    final subscription = Logger.root.onRecord
+        .where((r) => r.level == Level.WARNING && r.message.startsWith(prefix))
+        .listen((r) => messages.add(r.message));
+    addTearDown(subscription.cancel);
+    return messages;
+  }
 
   /// The ways a stream stops before its payload is complete.
   final interruptions = <String, Future<void> Function(E2EContainer c, String id)>{
@@ -86,6 +106,7 @@ void main() {
           await container.dispose();
           done.complete();
         } catch (error, stackTrace) {
+          await container?.dispose();
           done.completeError(error, stackTrace);
         }
       }, (error, _) => uncaught.add(error)),
@@ -104,11 +125,7 @@ void main() {
   group('inbound request interrupted because', () {
     for (final MapEntry(key: cause, value: interrupt) in interruptions.entries) {
       test('$cause: the failure is logged, not thrown, and the handler never runs', () async {
-        final warnings = <LogRecord>[];
-        final subscription = Logger.root.onRecord
-            .where((r) => r.level == Level.WARNING && r.message.contains('request-1'))
-            .listen(warnings.add);
-        addTearDown(subscription.cancel);
+        final warnings = warningsStartingWith('RPC request request-1 (echo) dropped');
         var handled = 0;
 
         final uncaught = await uncaughtDuring((c) async {
@@ -119,13 +136,17 @@ void main() {
           openStream(c, 's1', kRpcRequestTopic, requestAttributes('request-1'), totalLength: 10);
           sendChunk(c, 's1', 0, 'half');
           await settle();
+          expect(warnings, isEmpty);
+
           await interrupt(c, 's1');
+
+          // Awaited before the room is disposed, which cuts off whatever is still open.
+          await waitUntil(() => warnings.isNotEmpty);
         });
 
         expect(uncaught, isEmpty);
         expect(handled, 0);
         expect(warnings, hasLength(1));
-        expect(warnings.single.message, contains('echo'));
       });
     }
   });
@@ -145,42 +166,48 @@ void main() {
       openStream(c, 's2', kRpcRequestTopic, requestAttributes('request-2'));
       sendChunk(c, 's2', 0, 'whole');
       endStream(c, 's2');
-      await settle();
+      await waitUntil(() => payloads.isNotEmpty);
     });
 
     expect(uncaught, isEmpty);
     expect(payloads, ['whole']);
   });
 
-  test('a reply that cannot be sent because the room disconnected is logged, not thrown', () async {
-    final answer = Completer<String>();
-    final warnings = <LogRecord>[];
-    final subscription = Logger.root.onRecord
-        .where((r) => r.level == Level.WARNING && r.message.contains('request-1'))
-        .listen(warnings.add);
-    addTearDown(subscription.cancel);
+  /// The ways the room goes away while a handler is still working on its answer.
+  final transportLosses = <String, Future<void> Function(E2EContainer c)>{
+    'the transport is torn down': (c) => c.engine.cleanUp(),
+    'the engine is closed': (c) async => c.engine.markClosed(),
+  };
 
-    final uncaught = await uncaughtDuring((c) async {
-      c.room.registerRpcMethod('echo', (_) => answer.future);
-      openStream(c, 's1', kRpcRequestTopic, requestAttributes('request-1'));
-      sendChunk(c, 's1', 0, 'whole');
-      endStream(c, 's1');
-      await settle();
-      // The transport is gone while the local participant, which the reply is
-      // sent through, is still there.
-      await c.engine.cleanUp();
-      answer.complete('late');
-      await settle();
+  for (final MapEntry(key: cause, value: lose) in transportLosses.entries) {
+    test('a reply that cannot be sent because $cause does not throw', () async {
+      final handlerEntered = Completer<void>();
+      final answer = Completer<String>();
+
+      final uncaught = await uncaughtDuring((c) async {
+        c.room.registerRpcMethod('echo', (_) {
+          handlerEntered.complete();
+          return answer.future;
+        });
+        openStream(c, 's1', kRpcRequestTopic, requestAttributes('request-1'));
+        sendChunk(c, 's1', 0, 'whole');
+        endStream(c, 's1');
+        await handlerEntered.future;
+
+        await lose(c);
+        answer.complete('late');
+        await settle();
+      });
+
+      expect(uncaught, isEmpty);
     });
-
-    expect(uncaught, isEmpty);
-    expect(warnings, hasLength(1));
-  });
+  }
 
   group('response interrupted because', () {
     for (final MapEntry(key: cause, value: interrupt) in interruptions.entries) {
       test('$cause: the caller fails at once instead of waiting for its timeout', () async {
         Object? callerError;
+        final warnings = warningsStartingWith('RPC response for request');
 
         final uncaught = await uncaughtDuring((c) async {
           // The container loops the request back to this room, so a handler that
@@ -191,26 +218,26 @@ void main() {
                 .performRpc(PerformRpcParams(destinationIdentity: _agent, method: 'ask', payload: 'p'))
                 .then<void>((_) {}, onError: (Object error) => callerError = error),
           );
-          await settle();
-          final requestId = c.capturedDataPackets
-              .firstWhere((p) => p.hasStreamHeader() && p.streamHeader.topic == kRpcRequestTopic)
-              .streamHeader
-              .attributes[kRpcAttrRequestId]!;
+          bool isRequest(lk_models.DataPacket p) => p.hasStreamHeader() && p.streamHeader.topic == kRpcRequestTopic;
+          await waitUntil(() => c.capturedDataPackets.any(isRequest));
+          final requestId = c.capturedDataPackets.firstWhere(isRequest).streamHeader.attributes[kRpcAttrRequestId]!;
           openStream(c, 's2', kRpcResponseTopic, {kRpcAttrRequestId: requestId}, totalLength: 10);
           sendChunk(c, 's2', 0, 'half');
           await settle();
           expect(callerError, isNull);
 
           await interrupt(c, 's2');
-          await settle();
 
-          // Read before the room is disposed, which rejects whatever is pending.
+          // Awaited before the room is disposed, which cuts off whatever is still open. The
+          // warning shows the read itself failed, whichever error reached the caller first.
+          await waitUntil(() => callerError != null && warnings.isNotEmpty);
           final expectedCode = cause == 'the sender leaves' ? RpcError.recipientDisconnected : RpcError.responseTimeout;
           expect(callerError, isA<RpcError>().having((e) => e.code, 'code', expectedCode));
           expect(c.room.pendingRpcCount, 0);
         });
 
         expect(uncaught, isEmpty);
+        expect(warnings, hasLength(1));
       });
     }
   });

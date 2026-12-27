@@ -18,6 +18,7 @@ import '../core/engine.dart';
 import '../core/room.dart';
 import '../data_stream/errors.dart';
 import '../data_stream/stream_reader.dart';
+import '../exceptions.dart';
 import '../logger.dart';
 import '../participant/local.dart';
 import '../proto/livekit_models.pb.dart' as lk_models;
@@ -122,18 +123,17 @@ class RpcServerManager {
 
   /// Runs one inbound request: its ack, dispatch and reply.
   ///
-  /// The ack and the reply both wait for the publisher transport. When that
-  /// transport retires mid-request (the room cleaning up, disconnecting or
-  /// fully reconnecting), neither can reach the caller any more, and the
-  /// caller's own ack or response timeout reports the loss. The request then
-  /// ends here instead of failing the SDK listener that delivered it, which
-  /// would raise the reset into the host application's zone.
+  /// The ack and the reply both need the publisher transport. When it retires
+  /// mid-request (the room cleaning up, disconnecting or fully reconnecting) or
+  /// the engine closes, neither can reach the caller any more, and the caller's
+  /// own ack or response timeout reports the loss. The request then ends here
+  /// instead of failing the SDK listener that delivered it, which would raise
+  /// the failure into the host application's zone.
   ///
   /// A v2 request and its reply also travel over data streams, which fail with
-  /// a [DataStreamError] when they are cut off: the room cleans up, the caller
-  /// leaves, or chunks go missing. The same reasoning applies, but the room can
-  /// still be connected, so the loss is logged as a warning. No error packet is
-  /// sent, because the caller's timeout is the outcome it knows to retry.
+  /// a [DataStreamError], for example when the room cleans up, the caller
+  /// leaves or chunks go missing. The caller times out the same way, but the
+  /// room can still be connected, so the loss is logged as a warning.
   ///
   /// Every other failure still propagates. A handler's own errors never get
   /// here: [_dispatch] turns them into error responses.
@@ -141,9 +141,10 @@ class RpcServerManager {
     try {
       await serve();
     } on DataStreamError catch (error) {
-      logger.warning('RPC request $requestId ($method) dropped: its data stream was interrupted ($error)');
+      logger.warning('RPC request $requestId ($method) dropped: its data stream failed ($error)');
     } catch (error, stackTrace) {
-      if (!isPublisherConnectionReset(error)) {
+      final engineClosed = error is UnexpectedConnectionState && _room.engine.isClosed;
+      if (!engineClosed && !isPublisherConnectionReset(error)) {
         Error.throwWithStackTrace(error, stackTrace);
       }
       logger.fine('RPC request $requestId dropped: its publisher transport retired');
